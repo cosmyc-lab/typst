@@ -57,6 +57,7 @@
 //! [`Feature::CndSemantics`]: typst_library::Feature::CndSemantics
 
 use std::cell::OnceCell;
+use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 
 use ecow::EcoString;
@@ -233,6 +234,9 @@ pub struct Ancestry {
     /// The start markers whose printed title an enclosing paragraph
     /// renders.
     covered_titles: FxHashSet<Location>,
+    /// The page each element that only wraps floats is drawn on, see
+    /// [`Ancestry::into_drawn_pages`].
+    drawn_pages: FxHashMap<Location, NonZeroUsize>,
 }
 
 impl Ancestry {
@@ -247,6 +251,8 @@ impl Ancestry {
         }
         let floats = Floats::new(found);
         let places = FloatPlaces::of(paged);
+        let frames: Vec<&Frame> = paged.pages().iter().map(|page| &page.frame).collect();
+        ancestry.drawn_pages = places.wrapper_pages(&frames);
         for elem in paged.introspector().query(&FootnoteEntry::ELEM.select()) {
             let Some(entry) = elem.to_packed::<FootnoteEntry>() else { continue };
             if let Some(note) = entry.note.location() {
@@ -373,6 +379,18 @@ impl Ancestry {
     /// Whether `location` sits inside page furniture marked as a PDF artifact.
     pub fn is_artifact(&self, location: Location) -> bool {
         self.in_artifact.contains(&location)
+    }
+
+    /// The page each element that only wraps floats is drawn on, when it
+    /// differs from where its tags sit.
+    ///
+    /// A floating figure is a `place` wrapped in the figure's tags: both
+    /// sit where the figure is written, while the body is drawn at the top
+    /// or bottom of a page that may be another one. The element begins on
+    /// the earliest page one of its floats' bodies is drawn on. What is
+    /// laid out in a float's body already has the page it is drawn on.
+    pub fn into_drawn_pages(self) -> FxHashMap<Location, NonZeroUsize> {
+        self.drawn_pages
     }
 
     /// Every location inside a PDF artifact.
@@ -1221,6 +1239,124 @@ impl FloatPlaces {
     }
 }
 
+impl FloatPlaces {
+    /// The page each element whose tags hold floats and nothing drawn
+    /// begins on: the earliest page its floats' bodies are drawn on (see
+    /// [`Ancestry::into_drawn_pages`]).
+    fn wrapper_pages(&self, pages: &[&Frame]) -> FxHashMap<Location, NonZeroUsize> {
+        let mut found = FxHashMap::default();
+        if self.all.is_empty() {
+            return found;
+        }
+        let mut bodies = FxHashMap::default();
+        for (index, frame) in pages.iter().enumerate() {
+            let number = NonZeroUsize::new(index + 1).unwrap();
+            self.bodies(frame, number, &mut bodies);
+        }
+        // Tags stay open across pages, as in `walk`.
+        let mut open = Vec::new();
+        for frame in pages {
+            self.wrappers(frame, &bodies, &mut open, &mut found);
+        }
+        found
+    }
+
+    /// The page each float's body is first drawn on.
+    fn bodies(
+        &self,
+        frame: &Frame,
+        page: NonZeroUsize,
+        bodies: &mut FxHashMap<Location, NonZeroUsize>,
+    ) {
+        for (_, item) in frame.items() {
+            if let FrameItem::Group(group) = item {
+                if let Some(parent) = group.parent
+                    && self.all.contains(&parent.location)
+                {
+                    bodies.entry(parent.location).or_insert(page);
+                }
+                self.bodies(&group.frame, page, bodies);
+            }
+        }
+    }
+
+    /// Walk the tags of `frame`, settling each element that closes with
+    /// floats in it and nothing drawn. A float's body is drawn apart from
+    /// where it is written, so it is walked on a stack of its own: neither
+    /// does it draw into what is open around it, nor does what opens in it
+    /// wrap the float. Anything else drawn while an element is open counts,
+    /// page furniture and footnote entries included: an element whose tags
+    /// straddle a page break with such content between them keeps the
+    /// introspector's page.
+    fn wrappers(
+        &self,
+        frame: &Frame,
+        bodies: &FxHashMap<Location, NonZeroUsize>,
+        open: &mut Vec<Wrapper>,
+        pages: &mut FxHashMap<Location, NonZeroUsize>,
+    ) {
+        for (_, item) in frame.items() {
+            match item {
+                FrameItem::Group(group) => match group.parent {
+                    Some(parent) if self.all.contains(&parent.location) => {
+                        let mut own = Vec::new();
+                        self.wrappers(&group.frame, bodies, &mut own, pages);
+                    }
+                    _ => self.wrappers(&group.frame, bodies, open, pages),
+                },
+                FrameItem::Tag(Tag::Start(inner, _)) => {
+                    let Some(location) = inner.location() else { continue };
+                    open.push(Wrapper { location, floats: Vec::new(), draws: false });
+                }
+                FrameItem::Tag(Tag::End(location, ..)) => {
+                    let Some(index) =
+                        open.iter().rposition(|open| open.location == *location)
+                    else {
+                        continue;
+                    };
+                    // What opened inside and never closed closes with it.
+                    while open.len() > index {
+                        let closed = open.pop().unwrap();
+                        // The float written first is not always drawn first:
+                        // a float spanning the columns can be drawn on the
+                        // page before its tags.
+                        if !closed.draws
+                            && let Some(page) = closed
+                                .floats
+                                .iter()
+                                .filter_map(|float| bodies.get(float))
+                                .min()
+                        {
+                            pages.insert(closed.location, *page);
+                        }
+                        if let Some(outer) = open.last_mut() {
+                            outer.draws |= closed.draws;
+                            if self.all.contains(&closed.location) {
+                                outer.floats.push(closed.location);
+                            }
+                            outer.floats.extend(closed.floats);
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(innermost) = open.last_mut() {
+                        innermost.draws = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An element open while [`FloatPlaces::wrappers`] walks the tags.
+struct Wrapper {
+    location: Location,
+    /// The floats written inside it so far, in order.
+    floats: Vec<Location>,
+    /// Whether anything is drawn inside it, its floats' bodies aside.
+    draws: bool,
+}
+
 /// Where frame content is drawn, as far as decoration goes (cnd-sdk spec §2,
 /// "Decorative content").
 ///
@@ -1924,7 +2060,63 @@ fn normalized_text(content: &Content) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{occurs_as_words, words};
+    use rustc_hash::FxHashSet;
+    use std::num::NonZeroUsize;
+    use typst_library::foundations::Content;
+    use typst_library::introspection::{Location, Tag, TagFlags};
+    use typst_library::layout::{
+        Frame, FrameItem, FrameParent, GroupItem, Inherit, Point, Size,
+    };
+
+    use super::{FloatPlaces, occurs_as_words, words};
+
+    const FLAGS: TagFlags = TagFlags { introspectable: true, tagged: false };
+
+    fn start(frame: &mut Frame, location: Location) {
+        let content = Content::empty().located(location);
+        frame.push(Point::zero(), FrameItem::Tag(Tag::Start(content, FLAGS)));
+    }
+
+    fn end(frame: &mut Frame, location: Location) {
+        frame.push(Point::zero(), FrameItem::Tag(Tag::End(location, 0, FLAGS)));
+    }
+
+    /// A float's body, drawn in a group whose logical parent is its place.
+    fn body(frame: &mut Frame, place: Location) {
+        let mut group = GroupItem::new(Frame::soft(Size::zero()));
+        group.parent = Some(FrameParent::new(place, Inherit::Yes));
+        frame.push(Point::zero(), FrameItem::Group(group));
+    }
+
+    /// An element that holds two floats and nothing else begins on the
+    /// earliest page one of them is drawn on, even when that is the float
+    /// written second.
+    #[test]
+    fn an_element_holding_floats_begins_where_the_earliest_is_drawn() {
+        let [wrapper, first, second] = [1, 2, 3].map(Location::new);
+        let places = FloatPlaces {
+            all: FxHashSet::from_iter([first, second]),
+            decorative: FxHashSet::default(),
+        };
+        // Page 1: the element and both places are written here; the second
+        // float's body is drawn here too. Page 2: the first float's body.
+        let mut one = Frame::soft(Size::zero());
+        start(&mut one, wrapper);
+        start(&mut one, first);
+        end(&mut one, first);
+        start(&mut one, second);
+        end(&mut one, second);
+        end(&mut one, wrapper);
+        body(&mut one, second);
+        let mut two = Frame::soft(Size::zero());
+        body(&mut two, first);
+
+        let pages = places.wrapper_pages(&[&one, &two]);
+        let page = |n| NonZeroUsize::new(n).unwrap();
+        assert_eq!(pages.get(&wrapper), Some(&page(1)));
+        // A place holds no float of its own: the introspector's page stands.
+        assert_eq!(pages.len(), 1, "{pages:?}");
+    }
 
     /// `Floats::candidates` looks a float up by one word of the text it
     /// searches for: wherever that text occurs as words, each of its words

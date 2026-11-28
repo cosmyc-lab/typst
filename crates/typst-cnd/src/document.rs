@@ -139,7 +139,11 @@ impl Output for CndDocument {
         let mut footnotes = ctx.footnotes;
         let bibliography = ctx.bibliography;
         let mut nodes = ctx.roots;
-        let mut assigner = LocationAssigner::new(introspector.clone(), ctx.records);
+        let mut assigner = LocationAssigner::new(
+            introspector.clone(),
+            ctx.records,
+            ancestry.into_drawn_pages(),
+        );
         assigner.assign_all(&mut nodes, &mut footnotes);
 
         Ok(Self {
