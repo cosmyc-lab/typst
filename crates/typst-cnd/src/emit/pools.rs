@@ -14,9 +14,10 @@
 //! types, and for a suppressed `form: "none"` citation, `text_span` is
 //! `None` (the schema allows null spans).
 
+use rustc_hash::FxHashMap;
 use typst_library::engine::Engine;
 use typst_library::foundations::{Content, NativeElement, StyleChain};
-use typst_library::introspection::{Counter, Introspector};
+use typst_library::introspection::{Counter, Introspector, Location};
 use typst_library::model::{
     BibliographyElem, FootnoteElem, FootnoteEntry, RenderedEntry, Works,
 };
@@ -53,6 +54,14 @@ pub fn build_footnote_pool(
     ctx: &mut ConvertContext,
 ) -> typst_library::diag::SourceResult<()> {
     let counter = Counter::of(FootnoteElem::ELEM);
+    let entries: FxHashMap<Location, Location> = introspector
+        .query(&FootnoteEntry::ELEM.select())
+        .iter()
+        .filter_map(|elem| {
+            let entry = elem.to_packed::<FootnoteEntry>()?;
+            Some((entry.note.location()?, elem.location()?))
+        })
+        .collect();
     for elem in introspector.query(&FootnoteElem::ELEM.select()) {
         let Some(footnote) = elem.to_packed::<FootnoteElem>() else { continue };
         if footnote.is_ref() {
@@ -68,6 +77,9 @@ pub fn build_footnote_pool(
         if ctx.footnotes.iter().any(|f| f.id == id) {
             continue;
         }
+        // The note's quotes are read in the entry that prints it.
+        let scopes: Vec<Location> = entries.get(&own_loc).copied().into_iter().collect();
+        let _scoped = crate::emit::shown_quotes::within(&scopes);
         let text = footnote.body_content().map(extract_text).unwrap_or_default();
         let numbering = footnote.numbering.get_ref(styles);
         let label = counter

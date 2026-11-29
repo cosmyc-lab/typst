@@ -13,11 +13,12 @@
 
 use typst_library::engine::Engine;
 use typst_library::foundations::{Packed, Smart, StyleChain};
-use typst_library::introspection::Introspector;
+use typst_library::introspection::{Introspector, Location};
 use typst_library::model::{EnumElem, EnumItem, ListElem, TermsElem};
 
 use crate::emit::convert::{self, NodeRecord};
 use crate::emit::extract::{label_text, source_text};
+use crate::emit::shown_quotes;
 use crate::location::placeholder_location;
 use crate::model::{
     ListItem as CndListItem, ListNode, TermItem as CndTermItem, TermsNode, TextSlot,
@@ -66,11 +67,15 @@ pub fn from_terms(
     engine: &mut Engine,
     introspector: &dyn Introspector,
     terms: &Packed<TermsElem>,
+    label_scopes: &[Option<Location>],
 ) -> typst_library::diag::SourceResult<(TermsNode, NodeRecord)> {
     let (mut record, _) =
         convert::make_record(engine, introspector, &terms.clone().pack(), &[])?;
     let mut node = TermsNode::new(uuid::Uuid::new_v4(), placeholder_location());
     for (index, item) in terms.children.iter().enumerate() {
+        // The list's scope holds every label: read each in its own.
+        let scope = label_scopes.get(index).copied().flatten();
+        let _scoped = scope.map(|scope| shown_quotes::within(&[scope]));
         let (term, mut edges) = label_text(&item.term, &|span| source_text(engine, span));
         edges.slot = TextSlot::Term(index);
         record.add_text(edges);
