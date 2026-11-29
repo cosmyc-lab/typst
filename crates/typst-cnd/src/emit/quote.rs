@@ -1,12 +1,13 @@
 use ecow::EcoString;
 use typst_library::engine::Engine;
-use typst_library::foundations::{Packed, StyleChain};
-use typst_library::introspection::{Introspector, Location};
-use typst_library::model::{Attribution, QuoteElem};
+use typst_library::foundations::{Content, NativeElement, Packed, StyleChain};
+use typst_library::introspection::Introspector;
+use typst_library::model::{Attribution, CitationForm, CiteElem, QuoteElem};
+use typst_library::text::{SpaceElem, TextElem};
 
-use crate::emit::convert::{self, Records, Synthetic, TextRecord};
-use crate::emit::extract::{extract_text, label_text, source_text};
-use crate::emit::shown_quotes;
+use crate::emit::convert::{self, Records, Synthetic};
+use crate::emit::extract::extract_text;
+use crate::emit::realized::Realized;
 use crate::location::placeholder_location;
 use crate::model::{QuoteNode, RichText, TextSlot};
 
@@ -19,27 +20,37 @@ use crate::model::{QuoteNode, RichText, TextSlot};
 /// paragraph of the flow, whose text leaves the quote out, so the quote
 /// must carry it itself.
 ///
-/// The attribution is a text of the quote's own, walked as authored
-/// (`extract::label_text`), which gives its references and links. Its
-/// citations and footnotes are those of the paragraph the attribution is
-/// laid out in (see `convert`), the only one realized with their tags. The
-/// edges of the body belong to the body's paragraphs, never to the quote.
+/// The attribution is a text of the quote's own, read from the paragraph
+/// it is laid out in (see `convert`), as the page shows it, without the dash
+/// before it: a label attribution reads as its rendered citation. The edges
+/// of the body belong to the body's paragraphs, never to the quote.
 ///
 /// `lang` is the quote's language when it differs from the document's.
 pub fn convert(
     engine: &mut Engine,
     introspector: &dyn Introspector,
     quote: &Packed<QuoteElem>,
-    styles: StyleChain,
+    realized: &Realized,
     lang: Option<EcoString>,
-    attribution_scope: Option<Location>,
 ) -> typst_library::diag::SourceResult<(QuoteNode, Records)> {
-    // The attribution is laid out in a paragraph of its own: its quotes are
-    // read there, not among the body's.
-    let attribution = quote.attribution.get_cloned(styles).map(|attribution| {
-        let _scoped = attribution_scope.map(|scope| shown_quotes::within(&[scope]));
-        attribution_text(engine, &attribution)
-    });
+    let attribution = quote
+        .location()
+        .and_then(|location| realized.attribution_par(location))
+        .and_then(|par| {
+            // A label attribution is realized as a prose citation, spanned
+            // at the quote (`Attribution::realize`).
+            let authored = match quote.attribution.get_ref(StyleChain::default()) {
+                Some(Attribution::Content(content)) => Some(content.clone()),
+                Some(Attribution::Label(label)) => Some(
+                    CiteElem::new(*label)
+                        .with_form(Some(CitationForm::Prose))
+                        .pack()
+                        .spanned(quote.span()),
+                ),
+                None => None,
+            };
+            realized.label(engine, &[par], Some(&attribution_prefix()), authored)
+        });
 
     let id = uuid::Uuid::new_v4();
     let packed = quote.clone().pack();
@@ -50,7 +61,6 @@ pub fn convert(
     let mut node = QuoteNode::new(id, placeholder_location());
     if let Some((text, mut edges)) = attribution {
         edges.slot = TextSlot::Attribution;
-        edges.cite_markers.clear();
         record.add_text(edges);
         node.attribution = Some(text);
     }
@@ -76,20 +86,8 @@ pub fn convert(
     ))
 }
 
-/// The attribution's text with its edges: its content's, or a label's name
-/// with none (a label attribution is realized as a citation, which the
-/// attribution's paragraph carries).
-fn attribution_text(
-    engine: &Engine,
-    attribution: &Attribution,
-) -> (RichText, TextRecord) {
-    match attribution {
-        Attribution::Content(content) => {
-            label_text(content, &|span| source_text(engine, span))
-        }
-        Attribution::Label(label) => (
-            RichText::plain(label.resolve().as_str()),
-            TextRecord::new(TextSlot::Attribution),
-        ),
-    }
+/// What `Attribution::realize` lays out before the attribution: an em dash
+/// and a space.
+fn attribution_prefix() -> Content {
+    TextElem::packed('—') + SpaceElem::shared().clone()
 }

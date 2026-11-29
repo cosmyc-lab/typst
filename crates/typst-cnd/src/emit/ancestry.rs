@@ -180,6 +180,12 @@ pub struct Ancestry {
     /// enclosing one absorbs the nested one's footnote/citation/reference
     /// edges instead.
     covered_by_par: FxHashMap<Location, Location>,
+    /// The covered paragraphs that are an inline `box`'s body itself (see
+    /// [`Ancestry::is_box_body`]).
+    box_bodies: FxHashSet<Location>,
+    /// For each paragraph laid out while block quotes' tags are open, those
+    /// quotes, innermost first (see [`Ancestry::quotes_around`]).
+    quotes_around: FxHashMap<Location, Vec<Location>>,
     /// Elements that sit inside an `ArtifactElem` — page furniture (headers,
     /// footers, page decorations), which Typst's accessibility model already
     /// marks as "not document content".
@@ -225,10 +231,19 @@ pub struct Ancestry {
     /// For each element made of text (see [`is_text_node`]), the locales
     /// its glyphs are set in, with how many glyphs each, in the order met.
     locales: FxHashMap<Location, Vec<(Locale, usize)>>,
-    /// The scope a label text is laid out in, by the container that owns
-    /// it: a figure's caption by the figure, a term by its description's
-    /// slot (see [`Ancestry::label_lang_of`]).
-    label_scopes: FxHashMap<Location, Location>,
+    /// The paragraphs a label text is laid out in, in layout order, by the
+    /// node that owns it: a heading's by the heading, a figure's caption by
+    /// the figure, an admonition's printed title by its start marker (see
+    /// [`Ancestry::label_pars`]).
+    label_pars: FxHashMap<Location, Vec<Location>>,
+    /// Where each term is laid out, by its description's slot: the
+    /// paragraph that opens the description, and the term's own tag in it
+    /// (see [`Ancestry::term_text`]).
+    term_texts: FxHashMap<Location, (Location, Location)>,
+    /// The label texts laid out inside a paragraph rather than in
+    /// paragraphs of their own, by their owner: that paragraph and the
+    /// label's own tag in it (see [`Ancestry::label_range`]).
+    label_ranges: FxHashMap<Location, (Location, Location)>,
     /// The start markers that an end marker closed: the admonitions.
     admonitions: FxHashSet<Location>,
     /// The start markers laid out inside a paragraph, with that paragraph.
@@ -273,10 +288,39 @@ impl Ancestry {
         ancestry
     }
 
-    /// The scope of the label text owned by `owner` (see
-    /// [`Ancestry::label_lang_of`]).
-    pub fn label_scope(&self, owner: Location) -> Option<Location> {
-        self.label_scopes.get(&owner).copied()
+    /// The realized paragraphs the label text of the node at `owner` is laid
+    /// out in, in layout order: a heading's text, a figure's caption, an
+    /// admonition's printed title. A paragraph that an enclosing one renders
+    /// (an inline `box`) is not among them: that one holds its text.
+    ///
+    /// Each paragraph is the innermost absorbed one of its owner, so the
+    /// copy of a heading an outline lays out, absorbed by the outline, is
+    /// not the heading's.
+    pub fn label_pars(&self, owner: Location) -> &[Location] {
+        self.label_pars.get(&owner).map_or(&[], Vec::as_slice)
+    }
+
+    /// Where the term of the description slot at `slot` is laid out: the
+    /// paragraph its description opens with, and the location of the term's
+    /// own tag in it, which bounds the term's text.
+    pub fn term_text(&self, slot: Location) -> Option<(Location, Location)> {
+        self.term_texts.get(&slot).copied()
+    }
+
+    /// Where the label text of the node at `owner` is laid out when a show
+    /// rule lays it out inline (`show figure.caption: it => [-- #it.body]`):
+    /// the paragraph holding the label's tags, and the location of the
+    /// label's own tag, which bounds its text there.
+    pub fn label_range(&self, owner: Location) -> Option<(Location, Location)> {
+        self.label_ranges.get(&owner).copied()
+    }
+
+    /// Every label laid out inline (see [`Ancestry::label_range`]): its
+    /// owner, the paragraph holding it and the label's own tag.
+    pub fn label_ranges(&self) -> impl Iterator<Item = (Location, Location, Location)> {
+        self.label_ranges
+            .iter()
+            .map(|(owner, (par, tag))| (*owner, *par, *tag))
     }
 
     /// What the page shows for each smart quote, handed over to the
@@ -385,6 +429,23 @@ impl Ancestry {
         self.covered_by_par.get(&location).copied()
     }
 
+    /// Whether the covered paragraph at `location` is the body of an inline
+    /// `box` itself, laid out directly in the line of the paragraph covering
+    /// it — not a paragraph of a list, a table or another block laid out in
+    /// the box.
+    pub fn is_box_body(&self, location: Location) -> bool {
+        self.box_bodies.contains(&location)
+    }
+
+    /// The block quotes whose start and end tags the paragraph at `location`
+    /// is laid out between, in frame order, innermost first — whatever slot
+    /// the paragraph is given. A show rule that lays a quote out in a boxed
+    /// grid gives its paragraphs the grid's cells as slots, never the
+    /// quote's body; its attribution is still laid out between its tags.
+    pub fn quotes_around(&self, location: Location) -> &[Location] {
+        self.quotes_around.get(&location).map_or(&[], Vec::as_slice)
+    }
+
     /// Whether `location` sits inside page furniture marked as a PDF artifact.
     pub fn is_artifact(&self, location: Location) -> bool {
         self.in_artifact.contains(&location)
@@ -474,20 +535,29 @@ impl Ancestry {
     /// foreign word take that word's language. The tie-break keeps the
     /// result deterministic.
     pub fn lang_of(&self, location: Location) -> Option<EcoString> {
+        self.lang_of_all(&[location])
+    }
+
+    /// The language of the text laid out in all of `locations` together
+    /// (see [`Ancestry::lang_of`]): a label text laid out in several
+    /// paragraphs.
+    pub fn lang_of_all(&self, locations: &[Location]) -> Option<EcoString> {
+        let mut counts: Vec<(Locale, usize)> = Vec::new();
+        for location in locations {
+            for &(locale, count) in self.locales.get(location).into_iter().flatten() {
+                match counts.iter_mut().find(|(known, _)| *known == locale) {
+                    Some((_, total)) => *total += count,
+                    None => counts.push((locale, count)),
+                }
+            }
+        }
         let mut best: Option<(Locale, usize)> = None;
-        for &(locale, count) in self.locales.get(&location)? {
+        for (locale, count) in counts {
             if best.is_none_or(|(_, most)| count > most) {
                 best = Some((locale, count));
             }
         }
         best.map(|(locale, _)| locale.rfc_3066())
-    }
-
-    /// The language of the label text owned by `owner` (see
-    /// [`Ancestry::lang_of`]): the caption of the figure at `owner`, or the
-    /// term of the description slot at `owner`.
-    pub fn label_lang_of(&self, owner: Location) -> Option<EcoString> {
-        self.lang_of(*self.label_scopes.get(&owner)?)
     }
 
     /// Whether the figure at `figure` is a drawing (cnd-sdk spec §6.7): its
@@ -999,6 +1069,10 @@ struct Open {
     title_of: Option<Location>,
     /// Whether a paragraph inside it is absorbed (see [`absorbs`]).
     absorbs: bool,
+    /// For a label text's element — a heading, a figure's caption, an
+    /// admonition's printed title — the node that owns the text (see
+    /// [`Ancestry::label_pars`]).
+    label_of: Option<Location>,
     /// Whether it owns item slots (see [`owns_items`]).
     owns_items: bool,
     /// Whether it owns cell slots (see [`owns_cells`]).
@@ -1011,6 +1085,9 @@ struct Open {
     is_body_cell: bool,
     /// Whether it is a grid, which needs an anchor (see [`Ancestry::grids`]).
     is_grid: bool,
+    /// Whether it is a block that may become a node of its own, or a grid
+    /// (see [`Ancestry::is_box_body`]).
+    is_block: bool,
     /// Whether it is a `place` that does not float (see [`is_placed`]).
     is_placed: bool,
     /// For such a `place`, where it is written.
@@ -1035,8 +1112,9 @@ struct Open {
     /// text inside artifacts makes it decorative (see [`is_text_node`]).
     is_text_node: bool,
     /// Whether the locales of the glyphs laid out in it are counted (see
-    /// [`Ancestry::lang_of`]): an element made of text, or a label text's
-    /// scope (see [`label_owner`]).
+    /// [`Ancestry::lang_of`]): an element made of text, or a label that
+    /// may be read on its own from the paragraph it opens in (a term, a
+    /// caption laid out inline).
     counts_locale: bool,
     /// Whether the smart quotes laid out inside it are recorded under it
     /// (see [`ShownQuotes`]): a text a walk is made of.
@@ -1119,17 +1197,28 @@ fn label_owner(inner: &Content, stack: &[Open]) -> Option<Location> {
             .map(|open| open.location)
     };
     if let Some(caption) = inner.to_packed::<FigureCaption>() {
-        // A floating figure's body marker is not found in the float's frame:
-        // the caption names its figure.
-        return owner(SlotKind::FigureBody).or_else(|| caption.figure_location.flatten());
+        // The caption names its figure. The figure open around it is only a
+        // fallback: a floating figure's tags are not in the float's frame,
+        // where another figure (a long table broken across the page) may
+        // still be open.
+        return caption
+            .figure_location
+            .flatten()
+            .or_else(|| owner(SlotKind::FigureBody));
     }
     if admonition::is_title(inner) {
         return owner(SlotKind::AdmonitionBody);
     }
-    let marker = inner.to_packed::<PdfMarkerTag>()?;
-    (marker.kind == PdfMarkerTagKind::TermsItemLabel)
+    is_term_label(inner)
         .then(|| owner(SlotKind::TermDescription))
         .flatten()
+}
+
+/// Whether `inner` is a term's tag (`TermsItemLabel`).
+fn is_term_label(inner: &Content) -> bool {
+    inner
+        .to_packed::<PdfMarkerTag>()
+        .is_some_and(|marker| marker.kind == PdfMarkerTagKind::TermsItemLabel)
 }
 
 /// Whether `inner` becomes a node made of text alone. When every glyph such
@@ -1409,11 +1498,35 @@ fn walk(
                     }
                 }
 
+                if is_par {
+                    let quotes: Vec<Location> = stack
+                        .iter()
+                        .rev()
+                        .filter_map(|open| match open.slot {
+                            Some(SlotKey::QuoteBody(quote)) => Some(quote),
+                            _ => None,
+                        })
+                        .collect();
+                    if !quotes.is_empty() {
+                        ancestry.quotes_around.insert(location, quotes);
+                    }
+                }
                 let par = is_par.then(|| open_par(engine, floats, inner));
                 if let Some(par) = &par
                     && let Some(parent) = covering_par(stack, par)
                 {
                     ancestry.covered_by_par.insert(location, parent);
+                    // The body of an inline `box` itself: no block (a list,
+                    // a table, a grid…) laid out in the box holds it.
+                    let in_box = stack
+                        .iter()
+                        .rposition(|open| open.location == parent)
+                        .is_some_and(|index| {
+                            stack[index + 1..].iter().all(|open| !open.is_block)
+                        });
+                    if in_box {
+                        ancestry.box_bodies.insert(location);
+                    }
                     // An admonition's printed title that an enclosing
                     // paragraph renders.
                     if let Some(admonition) =
@@ -1445,11 +1558,32 @@ fn walk(
                 if scope.in_artifact(stack) {
                     ancestry.in_artifact.insert(location);
                 }
-                if stack
+                let absorber = stack
                     .iter()
-                    .any(|open| open.absorbs && open.encloses(floats, &in_floats))
-                {
+                    .rev()
+                    .find(|open| open.absorbs && open.encloses(floats, &in_floats));
+                if let Some(absorber) = absorber {
                     ancestry.absorbed.insert(location);
+                    // A paragraph of a label text, unless an enclosing
+                    // paragraph renders it (an inline `box`).
+                    if is_par
+                        && !ancestry.covered_by_par.contains_key(&location)
+                        && let Some(owner) = absorber.label_of
+                    {
+                        ancestry.label_pars.entry(owner).or_default().push(location);
+                    }
+                }
+                // A term opens its description's first paragraph, which holds
+                // its tag: the term is read from that paragraph, bounded by
+                // the tag.
+                let is_term_label = is_term_label(inner);
+                if is_term_label
+                    && let Some(slot) = label_owner(inner, stack)
+                    && let Some(par) = stack.get(scope.base..).and_then(|open| {
+                        open.iter().rev().find(|open| open.par.is_some())
+                    })
+                {
+                    ancestry.term_texts.entry(slot).or_insert((par.location, location));
                 }
                 let mut figure_par = None;
                 match innermost_slot(stack, floats, &in_floats, location) {
@@ -1562,8 +1696,22 @@ fn walk(
                     parent.had_child = true;
                 }
                 let label_owner = label_owner(inner, stack);
-                if let Some(owner) = label_owner {
-                    ancestry.label_scopes.entry(owner).or_insert(location);
+                let label_of = if inner.elem() == HeadingElem::ELEM {
+                    Some(location)
+                } else {
+                    label_owner.filter(|_| !is_term_label)
+                };
+                // A label laid out inline opens inside the paragraph that
+                // holds its text.
+                if let Some(owner) = label_of
+                    && let Some(par) = stack.get(scope.base..).and_then(|open| {
+                        open.iter().rev().find(|open| open.par.is_some())
+                    })
+                {
+                    ancestry
+                        .label_ranges
+                        .entry(owner)
+                        .or_insert((par.location, location));
                 }
                 stack.push(Open {
                     location,
@@ -1574,11 +1722,14 @@ fn walk(
                     bracket: bracket == Some(admonition::Marker::Start),
                     title_of: label_owner.filter(|_| admonition::is_title(inner)),
                     absorbs: absorbs(inner),
+                    label_of,
                     owns_items: owns_items(inner),
                     owns_cells: owns_cells(inner),
                     footer_start: footer_start(inner),
                     is_body_cell,
                     is_grid: inner.elem() == GridElem::ELEM,
+                    is_block: (is_node_kind(inner) && !is_par)
+                        || inner.elem() == GridElem::ELEM,
                     is_placed: is_placed(inner),
                     range: is_placed(inner)
                         .then(|| source_range(engine, inner.span()))
@@ -1593,10 +1744,14 @@ fn walk(
                     glyphs_in_artifact: 0,
                     glyphs_outside_artifact: 0,
                     is_text_node: is_par || is_text_node(inner),
-                    counts_locale: is_par || is_text_node(inner) || label_owner.is_some(),
+                    counts_locale: is_par
+                        || is_text_node(inner)
+                        || is_term_label
+                        || label_of.is_some(),
                     holds_quotes: is_par
                         || is_text_node(inner)
-                        || label_owner.is_some()
+                        || is_term_label
+                        || label_of.is_some()
                         || inner.elem() == FootnoteEntry::ELEM,
                 });
             }

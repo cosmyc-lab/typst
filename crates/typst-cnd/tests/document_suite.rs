@@ -534,6 +534,16 @@ fn newsletter_dashing_dept_news_template() {
         .collect();
     assert_eq!(quotes.len(), 1);
     assert_eq!(value(&quotes[0].attribution), Some("Prof. Herzog"));
+    // The template's caption rule writes dashes and the number around the
+    // body: the caption is the body alone.
+    let captions: Vec<&str> = all_nodes(&cnd.nodes)
+        .into_iter()
+        .filter_map(|n| match n {
+            CndNode::Figure(figure) => value(&figure.caption),
+            _ => None,
+        })
+        .collect();
+    assert!(captions.contains(&"Our new department rectangle"), "{captions:?}");
     assert_eq!(node_types(&quotes[0].children), ["paragraph"]);
     assert_eq!(
         first_paragraph(&quotes[0].children).trim(),
@@ -1704,9 +1714,11 @@ fn inline_boxes_are_absorbed_and_floats_are_not() {
         1,
         "an inline box became a paragraph of its own: {paragraphs:?}"
     );
-    assert!(
-        !joined.contains("see Section"),
-        "a box holding a cross-reference was emitted twice: {paragraphs:?}"
+    // The box is read as the page shows it, its reference rendered, once.
+    assert_eq!(
+        paragraphs.iter().filter(|p| p.contains("see Section")).count(),
+        1,
+        "a box holding a cross-reference was dropped or emitted twice: {paragraphs:?}"
     );
 
     // A float written inside a paragraph is deferred to wherever it fits,
@@ -1738,8 +1750,19 @@ fn inline_boxes_are_absorbed_and_floats_are_not() {
     );
 
     // Dropping the box's paragraph must not drop the edges only it carries:
-    // the enclosing paragraph holds the box body *unrealized*, so the
-    // footnote and citation tags exist nowhere else.
+    // its realized body is spliced into the enclosing paragraph, each edge
+    // spanning the marker the box renders.
+    let Some(CndNode::Paragraph(host)) = find_paragraph(&cnd.nodes, "A sentence with")
+    else {
+        panic!("no host paragraph")
+    };
+    assert_eq!(
+        host.text.value,
+        "A sentence with see Section\u{a0}1, with [1], and with boxed1 tail in it."
+    );
+    assert_eq!(span_slices(&host.text, &ref_pairs(&host.text)), ["Section\u{a0}1"]);
+    assert_eq!(span_slices(&host.text, &cite_pairs(&host.text)), ["[1]"]);
+    assert_eq!(span_slices(&host.text, &footnote_pairs(&host.text)), ["1"]);
     let edges = paragraph_edges(&cnd.nodes, "A sentence with");
     assert!(
         edges.footnotes.contains(&"1".to_string()),
@@ -4243,20 +4266,16 @@ fn edges_in_an_attribution_sit_on_the_attribution() {
     let cnd = cnd_for_example("containers_quotes_notes.typ");
     let quotes = block_quotes(&cnd.nodes);
 
-    // A citation written in the attribution is an edge of the attribution;
-    // the attribution's value is not the paragraph it is laid out in, so
-    // the edge has no span. The body keeps its own reference.
+    // A citation written in the attribution is an edge of the attribution,
+    // read from the paragraph it is laid out in, the dash before it left
+    // out: the edge spans the rendered citation. The body keeps its own
+    // reference.
     let grace = quotes[1];
     let attribution = grace.attribution.as_ref().expect("an attribution");
-    assert!(attribution.value.starts_with("Grace, after"), "{attribution:?}");
-    assert_eq!(
-        attribution
-            .cites
-            .iter()
-            .map(|c| (c.label.as_str(), c.text_span.is_none()))
-            .collect::<Vec<_>>(),
-        [("knuth", true)]
-    );
+    assert_eq!(attribution.value, "Grace, after [1]");
+    let cites = cite_pairs(attribution);
+    assert_eq!(cites.iter().map(|c| c.0).collect::<Vec<_>>(), ["knuth"]);
+    assert_eq!(span_slices(attribution, &cites), ["[1]"]);
     assert!(attribution.refs.is_empty());
     assert_eq!(node_types(&grace.children), ["paragraph"]);
     let CndNode::Paragraph(body) = &grace.children[0] else { unreachable!() };
@@ -4268,14 +4287,14 @@ fn edges_in_an_attribution_sit_on_the_attribution() {
     );
     assert!(body.text.refs[0].text_span.is_some());
 
-    // A label attribution is a citation of that label.
+    // A label attribution is a citation of that label, in prose form: its
+    // text is the rendered citation, which the edge spans.
     let cited = quotes[2];
     let attribution = cited.attribution.as_ref().expect("an attribution");
-    assert_eq!(
-        attribution.cites.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(),
-        ["knuth"]
-    );
-    assert!(attribution.cites[0].text_span.is_none());
+    assert_eq!(attribution.value, "D. Knuth [1]");
+    let cites = cite_pairs(attribution);
+    assert_eq!(cites.iter().map(|c| c.0).collect::<Vec<_>>(), ["knuth"]);
+    assert_eq!(span_slices(attribution, &cites), ["D. Knuth [1]"]);
     assert_eq!(paragraph_values(&cited.children), ["QC1 body."]);
     for node in all_nodes(&cited.children) {
         for text in node.texts() {
@@ -4747,17 +4766,13 @@ fn edges_written_in_a_term_sit_on_the_term() {
     let cnd = cnd_for_example("marks.typ");
     let terms = find_terms(&cnd.nodes);
     let marked = &terms[0].items[2];
-    assert_eq!(marked.term.value, "Marked");
-    let refs: Vec<_> = marked
-        .term
-        .refs
-        .iter()
-        .map(|r| (r.label.as_str(), r.text_span.clone()))
-        .collect();
-    assert_eq!(refs, [("fig-b", None)]);
-    // A footnote written in a term has no edge yet: its rendered marker is
-    // not in the term's authored content.
-    assert!(marked.term.footnotes.is_empty());
+    // The term reads as the page shows it: the reference's text, then the
+    // footnote's marker.
+    assert_eq!(marked.term.value, "Marked Figure\u{a0}22");
+    let refs = ref_pairs(&marked.term);
+    assert_eq!(refs.iter().map(|r| r.0).collect::<Vec<_>>(), ["fig-b"]);
+    assert_eq!(span_slices(&marked.term, &refs), ["Figure\u{a0}2"]);
+    assert_eq!(span_slices(&marked.term, &footnote_pairs(&marked.term)), ["2"]);
 
     // Nothing written in the term lands on the definition.
     let definition = paragraph_at(&marked.children, 0);
@@ -4766,18 +4781,14 @@ fn edges_written_in_a_term_sit_on_the_term() {
     assert!(definition.text.footnotes.is_empty(), "{:?}", definition.text.footnotes);
     assert!(definition.text.cites.is_empty(), "{:?}", definition.text.cites);
 
-    // A citation in a term sits on the term, span-less.
+    // A citation in a term sits on the term, spanning its rendered text.
     let cnd = cnd_for_example("bib_rich.typ");
     let terms = find_terms(&cnd.nodes);
     let item = &terms[0].items[0];
-    assert_eq!(item.term.value, "Prior art");
-    let cites: Vec<_> = item
-        .term
-        .cites
-        .iter()
-        .map(|c| (c.label.as_str(), c.text_span.clone()))
-        .collect();
-    assert_eq!(cites, [("jones2022", None)]);
+    let cites = cite_pairs(&item.term);
+    assert_eq!(cites.iter().map(|c| c.0).collect::<Vec<_>>(), ["jones2022"]);
+    let cited = span_slices(&item.term, &cites);
+    assert_eq!(item.term.value, format!("Prior art {}", cited[0]));
     assert!(item.term.refs.is_empty(), "a citation key is no cross-reference");
     let definition = paragraph_at(&item.children, 0);
     assert!(definition.text.cites.is_empty(), "{:?}", definition.text.cites);
@@ -4857,7 +4868,7 @@ fn label_texts_take_their_own_lang() {
 }
 
 #[test]
-fn a_dropped_citation_leaves_one_space_in_a_label() {
+fn a_citation_in_a_caption_reads_as_rendered() {
     let cnd = cnd_for_example("bib_rich.typ");
     let caption = all_nodes(&cnd.nodes)
         .into_iter()
@@ -4866,9 +4877,10 @@ fn a_dropped_citation_leaves_one_space_in_a_label() {
             _ => None,
         })
         .expect("a caption");
-    assert_eq!(caption.value, "Shown in and later.");
-    let cites: Vec<_> = caption.cites.iter().map(|c| c.label.as_str()).collect();
-    assert_eq!(cites, ["knuth"]);
+    assert_eq!(caption.value, "Shown in (Knuth, 1992) and later.");
+    let cites = cite_pairs(caption);
+    assert_eq!(cites.iter().map(|c| c.0).collect::<Vec<_>>(), ["knuth"]);
+    assert_eq!(span_slices(caption, &cites), ["(Knuth, 1992)"]);
 }
 
 /// The figure with `label`, wherever it sits.
@@ -4971,12 +4983,14 @@ fn table_kind_hint_never_leaks() {
 #[test]
 fn ref_never_lands_on_an_unlabelled_target() {
     // Over every example: an edge names a label a node carries, and no
-    // heading holds an edge, since no example but `math_refs.typ` writes a
-    // reference in a heading's own text (that one is pinned in
-    // `refs_written_in_a_heading_or_caption_sit_there`).
+    // heading holds an edge, since no example but `math_refs.typ` and
+    // `label_texts_realized.typ` writes a reference in a heading's own text
+    // (pinned in `refs_written_in_a_heading_or_caption_sit_there` and
+    // `a_reference_in_a_heading_reads_as_rendered`).
     for path in all_example_files() {
         let name = path.file_name().and_then(|n| n.to_str()).expect("name");
-        let refs_in_headings = name == "math_refs.typ";
+        let refs_in_headings =
+            matches!(name, "math_refs.typ" | "label_texts_realized.typ");
         let cnd = cnd_for_example(name);
         let nodes = all_nodes_full(&cnd);
         let carries = |label: &str| {
@@ -5111,7 +5125,7 @@ fn edges_in_inline_math_sit_on_their_text() {
             ("paragraph", paragraph.text.value.clone()),
             ("figure", caption.value.clone()),
             ("terms", item.term.value.clone()),
-            ("heading", "Section naming".to_string()),
+            ("heading", "Section naming Section\u{a0}1".to_string()),
         ]
     );
     let after = paragraph_at(&target.children, 2);
@@ -5122,11 +5136,15 @@ fn edges_in_inline_math_sit_on_their_text() {
 #[test]
 fn refs_written_in_a_heading_or_caption_sit_there() {
     let cnd = cnd_for_example("math_refs.typ");
-    let heading = find_heading(&cnd.nodes, "Section naming");
-    assert_eq!(ref_pairs(&heading.text), [("sec-target", None)]);
+    let heading = find_heading(&cnd.nodes, "Section naming Section\u{a0}1");
+    let refs = ref_pairs(&heading.text);
+    assert_eq!(refs.iter().map(|r| r.0).collect::<Vec<_>>(), ["sec-target"]);
+    assert_eq!(span_slices(&heading.text, &refs), ["Section\u{a0}1"]);
     let figure = figure_by_label(&cnd, "fig-naming");
     let caption = figure.caption.as_ref().expect("a caption");
-    assert_eq!(ref_pairs(caption), [("fig-math", None)]);
+    let refs = ref_pairs(caption);
+    assert_eq!(refs.iter().map(|r| r.0).collect::<Vec<_>>(), ["fig-math"]);
+    assert_eq!(span_slices(caption, &refs).len(), 1);
     // Nothing else refers to `fig-math`.
     let count = all_nodes_full(&cnd)
         .into_iter()
@@ -5429,14 +5447,11 @@ fn admonition_title_carries_its_edges() {
         })
         .expect("the admonition whose title refers and links");
     let title = inner.title.as_ref().unwrap();
-    assert_eq!(title.value, "See and the guide");
-    // A reference met as authored has no text, so no span (as in a caption).
-    let refs: Vec<(&str, Option<&Vec<i64>>)> = title
-        .refs
-        .iter()
-        .map(|reference| (reference.label.as_str(), reference.text_span.as_ref()))
-        .collect();
-    assert_eq!(refs, [("fig-tip", None)]);
+    assert_eq!(title.value, "See Figure\u{a0}1 and the guide");
+    // The reference renders its text, which its span covers.
+    let refs = ref_pairs(title);
+    assert_eq!(refs.iter().map(|r| r.0).collect::<Vec<_>>(), ["fig-tip"]);
+    assert_eq!(span_slices(title, &refs), ["Figure\u{a0}1"]);
     assert_eq!(title.links.len(), 1);
     let link = &title.links[0];
     assert_eq!(link.href, "https://example.com");
@@ -5865,4 +5880,290 @@ fn a_footnote_in_a_boxed_artifact_does_not_shift_the_quotes_after_it() {
         text_holding(&cnd, "Fnpar"),
         "Fnpar: then \u{ab}\u{202f}vrai\u{202f}\u{bb}."
     );
+}
+
+// Label texts read from their realized paragraph (examples/
+// label_texts_realized.typ): what the page shows, numbering and supplement
+// aside.
+
+/// Every `(label, span)` of a text's `footnotes`.
+fn footnote_pairs(text: &RichText) -> Vec<(&str, Option<Vec<i64>>)> {
+    text.footnotes
+        .iter()
+        .map(|f| (f.label.as_str(), f.text_span.clone()))
+        .collect()
+}
+
+/// The text each span of `pairs` covers in `text`.
+fn span_slices(text: &RichText, pairs: &[(&str, Option<Vec<i64>>)]) -> Vec<String> {
+    pairs
+        .iter()
+        .map(|(_, span)| codepoint_slice(&text.value, span.as_deref().expect("a span")))
+        .collect()
+}
+
+#[test]
+fn a_reference_in_a_heading_reads_as_rendered() {
+    let cnd = cnd_for_example("label_texts_realized.typ");
+    let heading = find_by_label(&cnd.nodes, "see").expect("heading see");
+    let CndNode::Heading(heading) = heading else { panic!("see is a heading") };
+    // A reference renders its supplement and number joined by a no-break
+    // space.
+    assert_eq!(heading.text.value, "See Section\u{a0}1 for more");
+    let refs = ref_pairs(&heading.text);
+    assert_eq!(refs.len(), 1, "{refs:?}");
+    assert_eq!(refs[0].0, "intro");
+    assert_eq!(span_slices(&heading.text, &refs), ["Section\u{a0}1"]);
+    assert_eq!(
+        heading.heading_path,
+        ["1. Intro", "1.1. See Section\u{a0}1 for more"],
+        "the path reads the text as rendered"
+    );
+}
+
+#[test]
+fn a_caption_built_with_context_reads_its_value() {
+    let cnd = cnd_for_example("label_texts_realized.typ");
+    let figure = figure_by_label(&cnd, "ctx");
+    assert_eq!(value(&figure.caption), Some("Caption via X"));
+}
+
+#[test]
+fn a_text_show_rule_applies_in_a_heading() {
+    let cnd = cnd_for_example("label_texts_realized.typ");
+    let heading = find_by_label(&cnd.nodes, "acme").expect("heading acme");
+    let CndNode::Heading(heading) = heading else { panic!("acme is a heading") };
+    assert_eq!(heading.text.value, "About Acme Corp");
+    assert_eq!(
+        heading.heading_path.last().map(String::as_str),
+        Some("1.3. About Acme Corp")
+    );
+}
+
+#[test]
+fn a_replaced_first_word_under_the_default_rule_stays() {
+    // Under Typst's own heading rule nothing is trimmed beyond the
+    // numbering: a text show rule's replacement at either edge stays.
+    let cnd = cnd_for_example("label_texts_realized.typ");
+    assert_eq!(heading_by_label(&cnd, "acme-first").text.value, "Acme Corp first");
+}
+
+#[test]
+fn a_term_replaced_by_a_text_show_rule_stays() {
+    // The terms rule is Typst's own: the replacement is the whole term.
+    let cnd = cnd_for_example("label_texts_realized.typ");
+    let terms = find_terms(&cnd.nodes);
+    let last = terms.last().expect("terms").items.last().expect("an item");
+    assert_eq!(last.term.value, "Acme Corp");
+}
+
+#[test]
+fn an_unnumbered_label_under_a_custom_rule_is_its_body() {
+    let cnd = cnd_for_example("label_texts_realized.typ");
+    assert_eq!(
+        value(&figure_by_label(&cnd, "unnum-cap").caption),
+        Some("Plain unnumbered")
+    );
+    let heading = heading_by_label(&cnd, "unnum-head");
+    assert_eq!(heading.text.value, "Plain unnumbered heading");
+    assert_eq!(
+        heading.heading_path.last().map(String::as_str),
+        Some("Plain unnumbered heading")
+    );
+    // No paragraph repeats the decorated caption.
+    let paragraphs = all_paragraph_values(&cnd);
+    assert!(!paragraphs.iter().any(|p| p.contains("Plain unnumbered")), "{paragraphs:?}");
+}
+
+#[test]
+fn an_inline_caption_holds_its_edges_once() {
+    // A caption laid out inline sits in its figure's paragraph: that
+    // paragraph leaves it out, so each edge is on the caption alone.
+    let cnd = cnd_for_example("label_texts_realized.typ");
+    let caption = figure_by_label(&cnd, "inline-cap")
+        .caption
+        .clone()
+        .expect("a caption");
+    assert!(caption.value.starts_with("Inline noted"), "{:?}", caption.value);
+    assert!(caption.value.ends_with(" and Section\u{a0}1"), "{:?}", caption.value);
+    let note = footnote_pairs(&caption)[0].0.to_string();
+    let texts: Vec<&RichText> = all_nodes_full(&cnd)
+        .into_iter()
+        .flat_map(|node| node.texts())
+        .collect();
+    let holding = |f: &dyn Fn(&RichText) -> bool| texts.iter().filter(|t| f(t)).count();
+    assert_eq!(holding(&|t| t.footnotes.iter().any(|f| f.label == note)), 1);
+    assert_eq!(holding(&|t| t.value.contains("Inline noted")), 1);
+    assert_eq!(
+        holding(&|t| t.value.contains("Inline noted")
+            && t.refs.iter().any(|r| r.label == "intro")),
+        1
+    );
+}
+
+#[test]
+fn an_attribution_in_a_boxed_grid_holds_its_edges_once() {
+    // The quote's show rule boxes it in a grid: the attribution is found
+    // between the quote's tags, the rule's dash left out.
+    let cnd = cnd_for_example("label_texts_realized.typ");
+    let quote = all_nodes(&cnd.nodes)
+        .into_iter()
+        .find_map(|node| match node {
+            CndNode::Quote(quote) => Some(quote),
+            _ => None,
+        })
+        .expect("a quote");
+    let attribution = quote.attribution.as_ref().expect("an attribution");
+    assert_eq!(attribution.value, "Ada about Section\u{a0}1");
+    assert_eq!(span_slices(attribution, &ref_pairs(attribution)), ["Section\u{a0}1"]);
+    let holders = all_nodes_full(&cnd)
+        .into_iter()
+        .flat_map(|node| node.texts())
+        .filter(|text| text.value.contains("Ada about"))
+        .count();
+    assert_eq!(holders, 1);
+}
+
+#[test]
+fn a_footnote_in_a_heading_a_caption_or_a_term_is_an_edge_of_it() {
+    let cnd = cnd_for_example("label_texts_realized.typ");
+    let heading = find_by_label(&cnd.nodes, "noted").expect("heading noted");
+    let CndNode::Heading(heading) = heading else { panic!("noted is a heading") };
+    let caption = figure_by_label(&cnd, "cap").caption.clone().expect("a caption");
+    let term = find_terms(&cnd.nodes)[0].items[0].term.clone();
+    for (text, note) in [
+        (&heading.text, "A note in a heading."),
+        (&caption, "A note in a caption."),
+        (&term, "A note in a term."),
+    ] {
+        let notes = footnote_pairs(text);
+        assert_eq!(notes.len(), 1, "{:?}: {notes:?}", text.value);
+        let entry = cnd
+            .footnotes
+            .iter()
+            .find(|entry| entry.label == notes[0].0)
+            .expect("the edge resolves in the pool");
+        assert_eq!(footnote_text(entry), note);
+        // The span covers the rendered marker, a number.
+        let marker = span_slices(text, &notes);
+        assert!(marker[0].chars().all(|c| c.is_ascii_digit()), "{marker:?}");
+    }
+    assert_eq!(caption.value.split(char::is_numeric).next(), Some("Cap with note"));
+    assert_eq!(ref_pairs(&caption).iter().map(|r| r.0).collect::<Vec<_>>(), ["intro"]);
+    assert_eq!(span_slices(&caption, &ref_pairs(&caption)), ["Section\u{a0}1"]);
+    // Nothing written in the term lands on its description.
+    let definition = paragraph_at(&find_terms(&cnd.nodes)[0].items[0].children, 0);
+    assert_eq!(definition.text.value, "The description.");
+    assert!(definition.text.footnotes.is_empty(), "{:?}", definition.text.footnotes);
+    assert_pool_refs_resolve(&cnd);
+}
+
+#[test]
+fn a_reference_in_an_inline_box_reads_as_rendered() {
+    let cnd = cnd_for_example("label_texts_realized.typ");
+    let text = paragraph_text(&cnd, "Texte");
+    assert_eq!(text.value, "Texte boxed Section\u{a0}1 fin.");
+    let refs = ref_pairs(text);
+    assert_eq!(refs.len(), 1, "{refs:?}");
+    assert_eq!(span_slices(text, &refs), ["Section\u{a0}1"]);
+}
+
+#[test]
+fn a_custom_supplement_and_separator_are_left_out_of_a_caption() {
+    // The separator `---` is a symbol, realized into its text: the caption
+    // still starts after it.
+    let cnd = cnd_for_example("label_texts_realized.typ");
+    let figure = figure_by_label(&cnd, "sep");
+    assert_eq!(value(&figure.caption), Some("Custom separator"));
+    let numbering = figure.numbering.as_ref().expect("a number");
+    assert_eq!(numbering.name.as_deref(), Some("Fig."));
+}
+
+/// The heading with `label`, wherever it sits.
+fn heading_by_label<'a>(
+    cnd: &'a typst_cnd::Cnd,
+    label: &str,
+) -> &'a typst_cnd::HeadingNode {
+    match find_by_label(&cnd.nodes, label) {
+        Some(CndNode::Heading(heading)) => heading,
+        _ => panic!("no heading <{label}>"),
+    }
+}
+
+#[test]
+fn a_custom_show_rule_keeps_what_the_author_wrote() {
+    let cnd = cnd_for_example("label_texts_realized.typ");
+    // The rule's `§`, numbering, `--` and `¶` are left out; the authored
+    // emphasis and the rendered reference stay, with their spans.
+    let heading = heading_by_label(&cnd, "decorated");
+    assert_eq!(heading.text.value, "Decorated heading Section\u{a0}1");
+    assert_eq!(mark_slices(&heading.text, typst_cnd::EMPH), ["heading"]);
+    assert_eq!(span_slices(&heading.text, &ref_pairs(&heading.text)), ["Section\u{a0}1"]);
+    // The caption rule's dashes and number are left out.
+    let figure = figure_by_label(&cnd, "deco-cap");
+    assert_eq!(value(&figure.caption), Some("Decorated caption"));
+    // The paragraph the caption is laid out in repeats none of it.
+    let paragraphs = all_paragraph_values(&cnd);
+    assert!(
+        !paragraphs.iter().any(|p| p.contains("Decorated caption")),
+        "{paragraphs:?}"
+    );
+}
+
+#[test]
+fn a_replaced_edge_word_under_a_decorating_rule_stays() {
+    // A text rule's replacement touching the authored text is kept with it;
+    // the decoration around both is left out.
+    let cnd = cnd_for_example("label_texts_realized.typ");
+    assert_eq!(heading_by_label(&cnd, "limit").text.value, "Lead Corp words");
+    assert_eq!(heading_by_label(&cnd, "deco-acme-first").text.value, "Acme Corp first");
+    assert_eq!(heading_by_label(&cnd, "deco-acme-last").text.value, "About Acme Corp");
+}
+
+#[test]
+fn a_label_paragraph_of_only_a_replacement_stays_under_the_default_rule() {
+    let cnd = cnd_for_example("label_texts_realized.typ");
+    assert_eq!(
+        value(&figure_by_label(&cnd, "two-part").caption),
+        Some("First part Acme Corp")
+    );
+}
+
+#[test]
+fn a_decoration_made_of_a_text_rules_output_is_kept() {
+    // The known limit: the rule's `SEC` is replaced by `show "SEC"`, so
+    // nothing marks it as decoration, and the label keeps it.
+    let cnd = cnd_for_example("label_texts_realized.typ");
+    assert_eq!(heading_by_label(&cnd, "deco-limit").text.value, "Sec. Limit body");
+}
+
+#[test]
+fn a_spaced_replacement_next_to_the_decoration_is_kept() {
+    // An accepted limit: the rule's `SPACED` is replaced by `[Spaced. ]`,
+    // whose trailing space takes the place of the rule's own, so the
+    // replacement touches the authored text and is kept with it. The `¶`
+    // after the body is left out.
+    let cnd = cnd_for_example("label_texts_realized.typ");
+    assert_eq!(heading_by_label(&cnd, "deco-spaced").text.value, "Spaced. Spaced body");
+}
+
+#[test]
+fn a_footnote_marker_stays_out_of_the_heading_path() {
+    let cnd = cnd_for_example("label_texts_realized.typ");
+    let heading = heading_by_label(&cnd, "noted");
+    // The text keeps the marker and its edge, as a paragraph does.
+    assert_eq!(heading.text.value, "Noted1");
+    assert_eq!(span_slices(&heading.text, &footnote_pairs(&heading.text)), ["1"]);
+    assert_eq!(heading.heading_path.last().map(String::as_str), Some("1.2. Noted"));
+}
+
+/// The value of every paragraph, in every slot and footnote.
+fn all_paragraph_values(cnd: &typst_cnd::Cnd) -> Vec<String> {
+    all_nodes_full(cnd)
+        .into_iter()
+        .filter_map(|node| match node {
+            CndNode::Paragraph(p) => Some(p.text.value.clone()),
+            _ => None,
+        })
+        .collect()
 }

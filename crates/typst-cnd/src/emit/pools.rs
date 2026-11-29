@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use crate::emit::ancestry::Ancestry;
 use crate::emit::convert::{ConvertContext, Synthetic};
-use crate::emit::extract::{LinkDest, extract_text, label_text, no_source};
+use crate::emit::extract::{LinkDest, extract_text, rendered_text};
 use crate::model::{
     BibEntry, CiteRef, Footnote, FootnoteRef, LinkRef, RichText, TextSlot,
 };
@@ -234,9 +234,9 @@ pub fn build_bibliography_pool(
 
 /// The reference as displayed for a bibliography entry, as rich text: the
 /// optional prefix (e.g. the `[1]` label) joined with the entry body by a
-/// space. The rendered entry is content the style built, never realized,
-/// so it is walked as authored (`label_text`): the italics a style puts on
-/// a journal title are an `emph` mark.
+/// space. The rendered entry is content the style built, read as built
+/// (`extract::rendered_text`): the italics a style puts on a journal title
+/// are an `emph` mark.
 ///
 /// Its links to a URL are its `links` (spec §5.1: an edge in `formatted` is
 /// owned by the entry). Any other edge would resolve from a text that is no
@@ -248,8 +248,10 @@ fn formatted(entry: &RenderedEntry) -> RichText {
         }
         _ => entry.body.clone(),
     };
-    let (mut text, record) = label_text(&content, &no_source);
-    for (dest, span) in record.link_markers {
+    let rendered = rendered_text(&content);
+    let mut text = RichText::plain(rendered.value);
+    text.marks = rendered.marks;
+    for (dest, span) in rendered.links {
         if let LinkDest::Url(href) = dest {
             let text_span = span.filter(|(s, e)| s != e).map(|(s, e)| vec![s, e]);
             text.links.push(LinkRef { href: href.into(), text_span });

@@ -6,31 +6,33 @@ use typst_library::model::ParElem;
 
 use crate::emit::convert::{self, NodeRecord};
 use crate::emit::extract::{extract_rich, source_text};
+use crate::emit::realized::Realized;
 use crate::location::placeholder_location;
 use crate::model::{ParagraphNode, RichText};
 
-/// Convert a realized paragraph into a CND paragraph node. `lang` is its
-/// language when it differs from the document's.
+/// Convert a realized paragraph into a CND paragraph node, every inline box
+/// it covers spliced in (see `Realized::paragraph_body`). `lang` is its language when
+/// it differs from the document's.
 pub fn convert(
     engine: &mut Engine,
     introspector: &dyn Introspector,
     par: &Packed<ParElem>,
+    realized: &Realized,
     lang: Option<EcoString>,
 ) -> typst_library::diag::SourceResult<(ParagraphNode, NodeRecord)> {
-    let extracted = extract_rich(&par.body, &|span| source_text(engine, span));
+    let body = par
+        .location()
+        .and_then(|location| realized.paragraph_body(location))
+        .unwrap_or(&par.body)
+        .clone();
+    let extracted = extract_rich(&body, &|span| source_text(engine, span));
     let id = uuid::Uuid::new_v4();
     let location = placeholder_location();
     let packed = par.clone().pack();
-    let (mut record, mut edges) =
-        convert::make_record(engine, introspector, &packed, &extracted.markers)?;
+    let (mut record, _) = convert::make_record(engine, introspector, &packed, &[])?;
     // A citation or footnote written in a term is the term's: the
     // description paragraph the term is realized in leaves it out.
-    let suppressed = &extracted.suppressed;
-    edges.footnote_locs.retain(|(loc, _)| !suppressed.contains(loc));
-    edges
-        .cite_markers
-        .retain(|cite| cite.loc.is_none_or(|loc| !suppressed.contains(&loc)));
-    record.add_text(edges);
+    record.add_text(convert::extracted_record(&body, &extracted));
 
     let mut text = RichText::plain(extracted.value);
     text.lang = lang.map(Into::into);

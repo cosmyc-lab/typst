@@ -11,6 +11,7 @@ pub mod paragraph;
 pub mod pools;
 pub mod quote;
 pub mod reading_order;
+pub mod realized;
 pub mod refs;
 pub mod shown_quotes;
 pub mod table;

@@ -9,8 +9,9 @@
 //!
 //! - the node is built from the start marker, at its location: the page it
 //!   is on, its state, its place in reading order;
-//! - its `kind` and `title` are read from the marker's value, as authored —
-//!   never from the printed title, whose `strong` is the helper's styling;
+//! - its `kind` is read from the marker's value, as authored; its `title`
+//!   from the printed title, as the page shows it — the `strong` the helper
+//!   lays it out in is presentation, no mark of it;
 //! - its `children` are what is laid out between the two markers
 //!   (`SlotKey::AdmonitionBody`, see `ancestry`), the printed title aside:
 //!   that one is absorbed.
@@ -27,16 +28,16 @@
 //! the paragraph around the box renders whole yields none either (see
 //! `Ancestry::is_boxed_admonition`).
 
-use ecow::EcoString;
 use typst_library::engine::Engine;
 use typst_library::foundations::{Content, Label, Repr, Selector, Value};
 use typst_library::introspection::{Introspector, MetadataElem};
 use typst_utils::PicoStr;
 
 use crate::emit::convert::{self, NodeRecord};
-use crate::emit::extract::{extract_text, label_text, source_text};
+use crate::emit::extract::extract_text;
+use crate::emit::realized::Realized;
 use crate::location::placeholder_location;
-use crate::model::{AdmonitionNode, RichText, TextSlot};
+use crate::model::{AdmonitionNode, TextSlot};
 
 /// The label of the marker before a callout, which holds its kind and title.
 pub const START: &str = "cnd-admonition";
@@ -97,14 +98,14 @@ pub fn has_title(content: &Content) -> bool {
 }
 
 /// Convert a start marker into an `AdmonitionNode` with no children:
-/// `convert::assemble` routes the blocks laid out in its body into it.
-/// `lang` is the language of its printed title when it differs from the
-/// document's.
+/// `convert::assemble` routes the blocks laid out in its body into it. Its
+/// title is read from the paragraphs its printed title is laid out in (see
+/// `Realized::label`).
 pub fn convert(
     engine: &mut Engine,
     introspector: &dyn Introspector,
     content: &Content,
-    lang: Option<EcoString>,
+    realized: &Realized,
 ) -> typst_library::diag::SourceResult<(AdmonitionNode, NodeRecord)> {
     let value = content.to_packed::<MetadataElem>().map(|marker| &marker.value);
     let field = |name: &str| match value {
@@ -119,19 +120,13 @@ pub fn convert(
         None | Some(Value::None) => DEFAULT_KIND.to_string(),
         Some(other) => other.repr().to_string(),
     };
+    // The helper lays the title out as `strong(title)`: that `strong` is its
+    // presentation.
     let title = match field("title") {
-        Some(Value::Content(title)) => {
-            Some(label_text(&title, &|span| source_text(engine, span)))
-        }
-        Some(Value::Str(title)) => Some((
-            RichText::plain(title.as_str()),
-            convert::TextRecord::new(TextSlot::Title),
-        )),
         None | Some(Value::None) => None,
-        Some(other) => Some((
-            RichText::plain(other.repr().as_str()),
-            convert::TextRecord::new(TextSlot::Title),
-        )),
+        Some(title) => content.location().and_then(|location| {
+            realized.owned(engine, location, None, Some(title.display()))
+        }),
     }
     // A blank title says nothing.
     .filter(|(text, _)| !text.value.trim().is_empty());
@@ -143,8 +138,7 @@ pub fn convert(
 
     let id = uuid::Uuid::new_v4();
     let mut node = AdmonitionNode::new(id, kind, placeholder_location());
-    if let Some((mut text, mut edges)) = title {
-        text.lang = lang.map(Into::into);
+    if let Some((text, mut edges)) = title {
         edges.slot = TextSlot::Title;
         record.add_text(edges);
         node.title = Some(text);

@@ -5,18 +5,20 @@ use ecow::EcoString;
 use typst_library::World;
 use typst_library::engine::Engine;
 use typst_library::foundations::{
-    Content, Label, NativeElement, Packed, PlainText, Smart, StyleChain, Value,
+    Content, Label, NativeElement, Packed, PlainText, SequenceElem, Style, StyleChain,
+    StyledElem, Value,
 };
 use typst_library::introspection::{Location, Tag, TagElem};
+use typst_library::layout::HElem;
 use typst_library::math::{AttachElem, EquationElem, FracElem, RootElem};
 use typst_library::model::{
     ArtifactElem, CitationForm, CiteElem, Destination, EmphElem, EnumElem, FigureElem,
     FootnoteElem, HeadingElem, LinkElem, LinkMarker, LinkTarget, ListElem, PdfMarkerTag,
-    PdfMarkerTagKind, QuoteElem, RefElem, StrongElem, Supplement, TableElem, TermsElem,
+    PdfMarkerTagKind, QuoteElem, RefElem, StrongElem, TableElem, TermsElem,
 };
 use typst_library::text::{
-    HighlightElem, LinebreakElem, RawElem, SmartQuoteElem, StrikeElem, SubElem,
-    SuperElem, UnderlineElem,
+    HighlightElem, LinebreakElem, RawElem, SmartQuoteElem, SpaceElem, StrikeElem,
+    SubElem, SuperElem, UnderlineElem,
 };
 use typst_library::visualize::ImageElem;
 use typst_syntax::{FileId, Span};
@@ -333,8 +335,8 @@ pub struct Extracted {
     pub marks: Vec<Mark>,
     pub markers: Vec<ExtractedMarker>,
     /// The citation and footnote markers written in a term, which a term's
-    /// description paragraph opens with: they are edges of the term
-    /// (`label_text`), never of the paragraph, which must leave them out of
+    /// description paragraph opens with: they are edges of the term (see
+    /// [`tag_range`]), never of the paragraph, which must leave them out of
     /// the edges it collects by location.
     pub suppressed: Vec<Location>,
 }
@@ -414,7 +416,308 @@ pub fn extract_rich(content: &Content, source: SourceLookup<'_>) -> Extracted {
     let mut out = EcoString::new();
     let mut ctx = MarkerCtx { source: Some(source), ..MarkerCtx::default() };
     walk(content, &mut out, &mut ctx);
+    finish(out, ctx, false)
+}
 
+/// What to read of a label text's realized paragraphs (see
+/// [`extract_label`]).
+#[derive(Debug, Clone, Default)]
+pub struct Reading {
+    /// The content as authored. A mark element whose body is all of it (or
+    /// another such element) is the presentation of a show rule or a helper
+    /// (the `strong` of the terms rule), never the author's mark.
+    pub authored: Option<Content>,
+}
+
+/// The rich text of a label — a heading, a caption, a term, a quote's
+/// attribution, an admonition's title — read from the realized paragraphs
+/// laid out under it (a term: from its range of one, see [`tag_range`]),
+/// each with the scope its quotes are recorded under (see
+/// [`shown_quotes`]). Paragraphs are joined by a space; the value is
+/// trimmed, its marks and spans re-based on it.
+///
+/// The text is what the page shows: a reference renders its supplement and
+/// number, a `context` block its value, a footnote its marker, a text show
+/// rule its replacement.
+pub fn extract_label(
+    parts: &[(Location, Content)],
+    source: SourceLookup<'_>,
+    reading: &Reading,
+) -> Extracted {
+    let mut out = EcoString::new();
+    let mut ctx = MarkerCtx {
+        source: Some(source),
+        authored: reading.authored.clone(),
+        ..MarkerCtx::default()
+    };
+    for (scope, content) in parts {
+        if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+            out.push(' ');
+            ctx.pos += 1;
+        }
+        // Each paragraph is a text of its own: its quotes are counted from
+        // its start, under its own scope.
+        ctx.quotes_met.clear();
+        let _scoped = shown_quotes::within(&[*scope]);
+        walk(content, &mut out, &mut ctx);
+    }
+    finish(out, ctx, true)
+}
+
+/// How many leading pieces of a realized paragraph's `body` are the
+/// `expected` ones, in order: the numbering a heading's show rule puts
+/// before its body, or a caption's supplement, number and separator. The
+/// pieces are the leaves of the content tree — sequences and styles
+/// entered, tags left out — matched one by one from the start, as elements
+/// (a symbol by the text it is realized into, see [`shown_as`]); spacing
+/// that holds no text (a hanging indent) may come between them.
+///
+/// Zero when the paragraph does not start with all of them: a custom show
+/// rule built the paragraph, and nothing is left out.
+pub fn prefix_len(body: &Content, expected: &Content) -> usize {
+    let mut realized = Vec::new();
+    leaves(body, &mut realized);
+    let mut pieces = Vec::new();
+    leaves(expected, &mut pieces);
+    let same = |realized: &Content, piece: &Content| {
+        realized == piece
+            || (realized.is::<SpaceElem>() && piece.is::<SpaceElem>())
+            || shown_as(realized, piece)
+    };
+    let mut index = 0;
+    for piece in &pieces {
+        loop {
+            let Some(leaf) = realized.get(index) else { return 0 };
+            index += 1;
+            if same(leaf, piece) {
+                break;
+            }
+            if !leaf.is::<HElem>() {
+                return 0;
+            }
+        }
+    }
+    index
+}
+
+/// Whether the realized leaf `realized` shows the piece `piece` as written:
+/// a symbol (the `---` of a separator) is realized into its text, so the
+/// two are compared by the text each one lays out.
+fn shown_as(realized: &Content, piece: &Content) -> bool {
+    let text = |content: &Content| {
+        content.with::<dyn PlainText>().map(|textable| {
+            let mut text = EcoString::new();
+            textable.plain_text(&mut text);
+            text
+        })
+    };
+    match (text(realized), text(piece)) {
+        (Some(a), Some(b)) => !a.is_empty() && a == b,
+        _ => false,
+    }
+}
+
+/// The leaves of `content`, sequences and styles entered, tags left out:
+/// the pieces [`walk`] counts when it leaves a prefix out.
+fn leaves(content: &Content, out: &mut Vec<Content>) {
+    flatten(content, &mut |leaf| {
+        if !leaf.is::<TagElem>() {
+            out.push(leaf.clone());
+        }
+    });
+}
+
+/// Visit the leaves of `content` in order, tags included, sequences and
+/// styles entered. A walk reads no style, so the leaves say all it reads.
+fn flatten(content: &Content, f: &mut impl FnMut(&Content)) {
+    if let Some(sequence) = content.to_packed::<SequenceElem>() {
+        for child in &sequence.children {
+            flatten(child, f);
+        }
+    } else if let Some(styled) = content.to_packed::<StyledElem>() {
+        flatten(&styled.child, f);
+    } else {
+        f(content);
+    }
+}
+
+/// `body` without its first `count` leaves (see [`prefix_len`]), its tags
+/// kept.
+pub fn drop_leaves(body: &Content, count: usize) -> Content {
+    let mut left = count;
+    filter_leaves(body, &mut |leaf| {
+        if left > 0 && !leaf.is::<TagElem>() {
+            left -= 1;
+            false
+        } else {
+            true
+        }
+    })
+}
+
+/// `content` with only the leaves `keep` accepts, in order, the sequences
+/// and styles around them kept: a style says whether a leaf is a text show
+/// rule's output (see [`authored_range`]).
+fn filter_leaves(content: &Content, keep: &mut impl FnMut(&Content) -> bool) -> Content {
+    if let Some(sequence) = content.to_packed::<SequenceElem>() {
+        let children: Vec<Content> = sequence
+            .children
+            .iter()
+            .map(|child| filter_leaves(child, keep))
+            .collect();
+        Content::sequence(children)
+    } else if let Some(styled) = content.to_packed::<StyledElem>() {
+        filter_leaves(&styled.child, keep).styled_with_map(styled.styles.clone())
+    } else if keep(content) {
+        content.clone()
+    } else {
+        Content::empty()
+    }
+}
+
+/// The range of a realized paragraph's `body` that the `authored` content
+/// gave, from the first leaf that comes from it to the last (see
+/// `realized`'s module docs), and whether a show rule on the label's own
+/// element laid out text around it. A leaf comes from the authored content
+/// when its span is one of the authored content's spans, or when it is the
+/// start or end tag of an element whose span is: a reference's or a
+/// `context` block's rendered text, between its tags, stays. A text show
+/// rule's replacement touching the range at either edge (the label's first
+/// or last word replaced) is part of it. `None` when no leaf comes from it.
+///
+/// Under Typst's own rule (its prefix already cut out), every other leaf
+/// was laid out by a text show rule replacing an authored word: realization
+/// revokes that rule over its output (`Style::Revocation`), and a leaf in
+/// such a revoked style is no sign of a rule on the element. A leaf left
+/// out that lays out text and is in no revoked style is: only then is the
+/// label to be trimmed.
+pub fn authored_range(body: &Content, authored: &Content) -> Option<(Content, bool)> {
+    let mut spans = rustc_hash::FxHashSet::default();
+    let _ = authored.traverse(&mut |element: Content| {
+        if !element.span().is_detached() {
+            spans.insert(element.span());
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let mut leaves = Vec::new();
+    let mut revoked = Vec::new();
+    flatten_revoked(body, false, &mut |leaf, in_revoked| {
+        leaves.push(leaf.clone());
+        revoked.push(in_revoked);
+    });
+    let mut opened = Vec::new();
+    let mut from_authored = Vec::with_capacity(leaves.len());
+    for leaf in &leaves {
+        let authored = match leaf.to_packed::<TagElem>().map(|tag| &tag.tag) {
+            Some(Tag::Start(inner, _)) => {
+                let authored = spans.contains(&inner.span());
+                if authored && let Some(location) = inner.location() {
+                    opened.push(location);
+                }
+                authored
+            }
+            Some(Tag::End(location, ..)) => opened.contains(location),
+            None => !leaf.span().is_detached() && spans.contains(&leaf.span()),
+        };
+        from_authored.push(authored);
+    }
+    let mut first = from_authored.iter().position(|authored| *authored)?;
+    let mut last = from_authored.iter().rposition(|authored| *authored)?;
+    // A text rule's replacement of the first or last authored word touches
+    // the range: it is the author's word, as the page shows it.
+    while first > 0 && revoked[first - 1] {
+        first -= 1;
+    }
+    while last + 1 < leaves.len() && revoked[last + 1] {
+        last += 1;
+    }
+    let lays_out_text = |leaf: &Content| {
+        leaf.with::<dyn PlainText>().is_some_and(|textable| {
+            let mut text = EcoString::new();
+            textable.plain_text(&mut text);
+            !text.trim().is_empty()
+        })
+    };
+    let decorated = leaves
+        .iter()
+        .zip(&revoked)
+        .enumerate()
+        .filter(|(index, _)| *index < first || *index > last)
+        .any(|(_, (leaf, revoked))| !revoked && lays_out_text(leaf));
+    Some((Content::sequence(leaves[first..=last].iter().cloned()), decorated))
+}
+
+/// Visit the leaves of `content` as [`flatten`] does, telling whether each
+/// sits in a style that revokes a show rule: the output of a text show rule
+/// (see [`authored_range`]).
+fn flatten_revoked(content: &Content, revoked: bool, f: &mut impl FnMut(&Content, bool)) {
+    if let Some(sequence) = content.to_packed::<SequenceElem>() {
+        for child in &sequence.children {
+            flatten_revoked(child, revoked, f);
+        }
+    } else if let Some(styled) = content.to_packed::<StyledElem>() {
+        let revokes = styled
+            .styles
+            .iter()
+            .any(|style| matches!(style, Style::Revocation(_)));
+        flatten_revoked(&styled.child, revoked || revokes, f);
+    } else {
+        f(content, revoked);
+    }
+}
+
+/// `body` without what it lays out between the tags of the elements at
+/// `locations`, those tags included: the labels read from it on their own
+/// (see `Realized::paragraph_body`).
+pub fn cut_tag_ranges(body: &Content, locations: &[Location]) -> Content {
+    let mut open: Option<Location> = None;
+    filter_leaves(body, &mut |leaf| {
+        let tag = leaf.to_packed::<TagElem>().map(|tag| &tag.tag);
+        match (open, tag) {
+            (None, Some(Tag::Start(inner, _)))
+                if inner.location().is_some_and(|loc| locations.contains(&loc)) =>
+            {
+                open = inner.location();
+                false
+            }
+            (Some(location), Some(Tag::End(end, ..))) if *end == location => {
+                open = None;
+                false
+            }
+            (None, _) => true,
+            _ => false,
+        }
+    })
+}
+
+/// What a realized paragraph lays out between the tags of the element at
+/// `location`, those tags left out: a term, which opens its description's
+/// paragraph. `None` when the paragraph does not hold both tags.
+pub fn tag_range(body: &Content, location: Location) -> Option<Content> {
+    // Before the start tag, inside, after the end tag.
+    let mut stage = 0;
+    let range = filter_leaves(body, &mut |leaf| {
+        let tag = leaf.to_packed::<TagElem>().map(|tag| &tag.tag);
+        match (stage, tag) {
+            (0, Some(Tag::Start(inner, _))) if inner.location() == Some(location) => {
+                stage = 1;
+                false
+            }
+            (1, Some(Tag::End(end, ..))) if *end == location => {
+                stage = 2;
+                false
+            }
+            (1, _) => true,
+            _ => false,
+        }
+    });
+    (stage == 2).then_some(range)
+}
+
+/// Settle a walk: flush what is still open, trim when asked (or when an
+/// excluded element left a space at either end), and make the marks and
+/// spans canonical.
+fn finish(out: EcoString, ctx: MarkerCtx<'_>, trim: bool) -> Extracted {
     // A `LinkElem` whose `Tag::Start` opens within this walk but whose
     // matching `Tag::End` does not — left open here — would otherwise be
     // silently discarded: the edge disappears entirely instead of getting
@@ -480,7 +783,7 @@ pub fn extract_rich(content: &Content, source: SourceLookup<'_>) -> Extracted {
         done.iter_mut().map(|marker| &mut marker.span).collect();
     // An element left out at either end of the text leaves the space that
     // separated it from the rest: trim it, re-basing marks and spans.
-    let (value, marks, len) = if excluded_any {
+    let (value, marks, len) = if excluded_any || trim {
         let wide: Vec<bool> =
             spans.iter().map(|span| span.is_some_and(|(s, e)| s < e)).collect();
         let (value, marks) = trim_rebase(&out, marks, &mut spans);
@@ -541,13 +844,8 @@ struct MarkerCtx<'a> {
     /// The marker elements met inside an open term (see
     /// [`Extracted::suppressed`]).
     suppressed: Vec<Location>,
-    /// Whether the content walked is as authored ([`label_text`]): its
-    /// marks, references, citations and links are bare elements.
-    bare: bool,
-    /// The references met as authored, in order.
-    bare_refs: Vec<Packed<RefElem>>,
-    /// The citations met as authored, in order.
-    bare_cites: Vec<Packed<CiteElem>>,
+    /// The content as authored (see [`Reading::authored`]).
+    authored: Option<Content>,
     /// Whether any text scope was excluded during this walk.
     excluded_any: bool,
     /// An excluded scope just closed: the next text drops its leading
@@ -689,10 +987,6 @@ fn walk(content: &Content, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
         return;
     }
 
-    if ctx.bare && walk_bare(content, out, ctx) {
-        return;
-    }
-
     // A bare (unrealized) footnote or citation — as found inside content
     // that is text-extracted without realization, e.g. list-item or
     // table-cell bodies — must not leak its note body / supplement into the
@@ -739,6 +1033,13 @@ fn open_mark(inner: &Content, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
     if !ctx.excluded.is_empty() || !ctx.math.is_empty() {
         return;
     }
+    // A show rule's or a helper's presentation of the whole label is no
+    // mark of the author's (see `Reading::authored`).
+    if let Some(authored) = &ctx.authored
+        && presents(inner, authored)
+    {
+        return;
+    }
     let in_marker = !ctx.link_for_ref.is_empty()
         || ctx.open.iter().any(|frame| {
             matches!(frame.kind, MarkerKind::Cite(_) | MarkerKind::Footnote(_))
@@ -755,18 +1056,29 @@ fn open_mark(inner: &Content, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
     }
 }
 
+/// Whether the mark element `inner` presents all of `authored`: its body is
+/// that content, or another such element wrapping it (a show rule that
+/// emphasizes the `strong` a helper lays a title out in).
+fn presents(inner: &Content, authored: &Content) -> bool {
+    match inner.get_by_name("body") {
+        Ok(Value::Content(body)) => {
+            body == *authored || (mark_kind(&body).is_some() && presents(&body, authored))
+        }
+        _ => false,
+    }
+}
+
 /// Keep the references and citations written in an inline equation's
 /// `body` as edges of the text holding it. An inline equation is realized
 /// as one opaque formula, which renders their text but leaves no marker to
 /// span: each edge has no span, which a span reaching into the atomic
 /// `math` mark could not express anyway (spec §4.1 rule 4).
 ///
-/// Met as authored ([`label_text`]), they join the text's bare references
-/// and citations. Realized, a reference is a span-less marker and a
-/// citation a [`MarkerKind::MathCite`]. One written in a term is the
-/// term's, never the description paragraph's.
+/// A reference is a span-less marker and a citation a
+/// [`MarkerKind::MathCite`]. One written in a term is the term's, never the
+/// description paragraph's.
 fn math_edges(body: &Content, ctx: &mut MarkerCtx<'_>) {
-    if !ctx.bare && (!ctx.term_labels.is_empty() || !ctx.artifacts.is_empty()) {
+    if !ctx.term_labels.is_empty() || !ctx.artifacts.is_empty() {
         return;
     }
     let mut refs = Vec::new();
@@ -778,11 +1090,6 @@ fn math_edges(body: &Content, ctx: &mut MarkerCtx<'_>) {
             cites.push(cite.clone());
         }
     });
-    if ctx.bare {
-        ctx.bare_refs.extend(refs);
-        ctx.bare_cites.extend(cites);
-        return;
-    }
     for reference in refs {
         ctx.done.push(ExtractedMarker {
             kind: MarkerKind::Ref(reference.target),
@@ -882,140 +1189,92 @@ fn shown_quote(content: &Content, ctx: &mut MarkerCtx<'_>) -> Option<EcoString> 
     shown
 }
 
-/// Walk an element met as authored, in a label text ([`label_text`]):
-/// whether it was handled here.
+/// The rich text of content a citation style rendered: a bibliography
+/// entry's `formatted`. The style builds it, and it is never realized as a
+/// text of its own — a hidden bibliography lays out no entry, yet the pool
+/// holds every cited one — so it is read as built.
 ///
-/// - A reference or a citation renders text the authored content does not
-///   hold: it adds nothing to the value, and is kept for an edge with no
-///   span.
-/// - A link is an edge whose span covers its body.
-/// - An element of the mark table ([`mark_kind`]) is a mark over its body;
-///   an inline equation's text is its source, as in realized text.
-fn walk_bare(content: &Content, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) -> bool {
-    // What is dropped leaves the spaces around it: the next text drops its
-    // leading one, so `Intro @a and` reads "Intro and".
-    if let Some(reference) = content.to_packed::<RefElem>() {
-        ctx.bare_refs.push(reference.clone());
-        ctx.collapse_space = true;
-        return true;
-    }
-    if let Some(cite) = content.to_packed::<CiteElem>() {
-        ctx.bare_cites.push(cite.clone());
-        ctx.collapse_space = true;
-        return true;
-    }
-    if content.elem() == FootnoteElem::ELEM {
-        ctx.collapse_space = true;
-        return true;
-    }
-    if let Some(link) = content.to_packed::<LinkElem>() {
-        let start = ctx.pos;
-        walk(&link.body, out, ctx);
-        if let Some(dest) = link_dest(&link.dest) {
-            ctx.done.push(ExtractedMarker {
-                kind: MarkerKind::Link(dest),
-                span: Some((start, ctx.pos)),
-            });
-        }
-        return true;
-    }
-    let Some(kind) = mark_kind(content) else { return false };
-    let start = ctx.pos;
-    let mut raw = None;
-    if let Some(equation) = content.to_packed::<EquationElem>() {
-        raw = push_equation(content, &equation.body, out, ctx);
-        math_edges(&equation.body, ctx);
-    } else if let Some(textable) = content.with::<dyn PlainText>() {
-        push_plain(content, textable, out, ctx);
-    } else {
-        for (_, value) in content.fields() {
-            walk_value(value, out, ctx);
-        }
-    }
-    ctx.marks.push(Mark { start, end: ctx.pos, kind: kind.into(), raw });
-    true
+/// It holds what a style writes and nothing else: text, the marks of the
+/// mark table ([`mark_kind`]: the italics on a journal title), and links,
+/// each spanning its body. No reference, citation, footnote, smart quote or
+/// source is met there. The value is trimmed, its marks and spans re-based
+/// on it.
+pub fn rendered_text(content: &Content) -> Rendered {
+    let mut rendering = Rendering::default();
+    let mut out = EcoString::new();
+    render(content, &mut out, &mut rendering);
+    let Rendering { marks, mut links, .. } = rendering;
+    let mut spans: Vec<&mut Option<(i64, i64)>> =
+        links.iter_mut().map(|(_, span)| span).collect();
+    let (value, marks) = trim_rebase(&out, marks, &mut spans);
+    let len = value.chars().count() as i64;
+    let marks = canonical_marks(len, marks, &mut spans);
+    Rendered { value, marks, links }
 }
 
-/// The rich text of a label slot — a heading, a caption, a term, a quote's
-/// attribution, a bibliography entry — walked from the content the author
-/// wrote, which realization has not touched.
-///
-/// Its marks come from the elements of the mark table ([`mark_kind`]),
-/// inline math as its source. Its edges come back in a `TextRecord` (slot
-/// `Text`, for the caller to set):
-///
-/// - a link gives a `links` or `refs` edge whose span covers its body;
-/// - a reference gives a `refs` edge, and a citation a `cites` edge, both
-///   with no span: their rendered text is not in the authored content. A
-///   `@key` is a reference as authored; resolution sends it to `refs` or
-///   `cites` by whether the key is a bibliography entry;
-/// - a footnote gives no edge: it has no location to resolve.
-///
-/// The value is trimmed, its marks and spans re-based on it. Presentation a
-/// show rule adds at realization (the `strong` of the terms rule) is not
-/// authored, and never becomes a mark.
-pub fn label_text(
-    content: &Content,
-    source: SourceLookup<'_>,
-) -> (crate::model::RichText, crate::emit::convert::TextRecord) {
-    use crate::emit::convert::{CiteMarker, TextRecord};
-    use crate::model::TextSlot;
+/// Content a citation style rendered, as rich text (see [`rendered_text`]).
+#[derive(Debug, Default)]
+pub struct Rendered {
+    pub value: String,
+    pub marks: Vec<Mark>,
+    /// Each link's destination and the span of its body.
+    pub links: Vec<(LinkDest, Option<(i64, i64)>)>,
+}
 
-    let mut out = EcoString::new();
-    let mut ctx = MarkerCtx {
-        source: Some(source),
-        bare: true,
-        ..MarkerCtx::default()
-    };
-    walk(content, &mut out, &mut ctx);
+/// What [`render`] has gathered so far.
+#[derive(Default)]
+struct Rendering {
+    /// Code-point position in the text so far.
+    pos: i64,
+    marks: Vec<Mark>,
+    links: Vec<(LinkDest, Option<(i64, i64)>)>,
+}
 
-    let MarkerCtx { mut done, marks, bare_refs, bare_cites, .. } = ctx;
-    let (value, marks) = {
-        let mut spans: Vec<&mut Option<(i64, i64)>> =
-            done.iter_mut().map(|marker| &mut marker.span).collect();
-        let (value, marks) = trim_rebase(&out, marks, &mut spans);
-        let len = value.chars().count() as i64;
-        (value, canonical_marks(len, marks, &mut spans))
-    };
-
-    let mut record = TextRecord::new(TextSlot::Text);
-    for marker in done {
-        if let MarkerKind::Link(dest) = marker.kind {
-            record.link_markers.push((dest, marker.span));
+fn render(content: &Content, out: &mut EcoString, rendered: &mut Rendering) {
+    let start = rendered.pos;
+    if let Some(link) = content.to_packed::<LinkElem>() {
+        render(&link.body, out, rendered);
+        if let Some(dest) = link_dest(&link.dest) {
+            rendered.links.push((dest, Some((start, rendered.pos))));
+        }
+        return;
+    }
+    if content.is::<LinebreakElem>() {
+        if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+            out.push(' ');
+            rendered.pos += 1;
+        }
+        return;
+    }
+    if let Some(textable) = content.with::<dyn PlainText>() {
+        let before = out.len();
+        textable.plain_text(out);
+        rendered.pos += out[before..].chars().count() as i64;
+    } else {
+        for (_, value) in content.fields() {
+            render_value(value, out, rendered);
         }
     }
-    let materialized = StyleChain::default();
-    for reference in &bare_refs {
-        if !record.ref_targets.contains(&reference.target) {
-            record.ref_targets.push(reference.target);
-        }
-        let supplement = match &reference.supplement.get_ref(materialized).v {
-            Smart::Custom(Some(Supplement::Content(content))) => {
-                Some(extract_text(content).into())
+    if let Some(kind) = mark_kind(content) {
+        rendered.marks.push(Mark {
+            start,
+            end: rendered.pos,
+            kind: kind.into(),
+            raw: None,
+        });
+    }
+}
+
+fn render_value(value: Value, out: &mut EcoString, rendered: &mut Rendering) {
+    match value {
+        Value::Content(content) => render(&content, out, rendered),
+        Value::Array(array) => {
+            for value in array {
+                render_value(value, out, rendered);
             }
-            _ => None,
-        };
-        record.cite_markers.push(CiteMarker {
-            key: reference.target,
-            loc: None,
-            form: citation_form_str(Some(CitationForm::Normal)),
-            supplement,
-            span: None,
-        });
+        }
+        _ => {}
     }
-    for cite in &bare_cites {
-        record.cite_markers.push(CiteMarker {
-            key: cite.key,
-            loc: None,
-            form: citation_form_str(cite.form.get(materialized)),
-            supplement: cite_supplement(cite),
-            span: None,
-        });
-    }
-
-    let mut text = crate::model::RichText::plain(value);
-    text.marks = marks;
-    (text, record)
 }
 
 fn open_tag(inner: &Content, ctx: &mut MarkerCtx<'_>) {
