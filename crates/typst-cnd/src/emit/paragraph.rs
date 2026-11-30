@@ -29,7 +29,7 @@ pub fn convert(
     let id = uuid::Uuid::new_v4();
     let location = placeholder_location();
     let packed = par.clone().pack();
-    let (mut record, _) = convert::make_record(engine, introspector, &packed, &[])?;
+    let mut record = convert::make_record(engine, introspector, &packed)?;
     // A citation or footnote written in a term is the term's: the
     // description paragraph the term is realized in leaves it out.
     record.add_text(convert::extracted_record(&body, &extracted));

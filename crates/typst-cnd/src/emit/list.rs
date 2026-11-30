@@ -31,8 +31,7 @@ pub fn from_list(
     introspector: &dyn Introspector,
     list: &Packed<ListElem>,
 ) -> typst_library::diag::SourceResult<(ListNode, NodeRecord)> {
-    let (record, _) =
-        convert::make_record(engine, introspector, &list.clone().pack(), &[])?;
+    let record = convert::make_record(engine, introspector, &list.clone().pack())?;
     let mut node = ListNode::new(uuid::Uuid::new_v4(), placeholder_location());
     node.items = list.children.iter().map(|_| item(None)).collect();
     Ok((node, record))
@@ -44,8 +43,7 @@ pub fn from_enum(
     enum_: &Packed<EnumElem>,
     styles: StyleChain,
 ) -> typst_library::diag::SourceResult<(ListNode, NodeRecord)> {
-    let (record, _) =
-        convert::make_record(engine, introspector, &enum_.clone().pack(), &[])?;
+    let record = convert::make_record(engine, introspector, &enum_.clone().pack())?;
     let mut node = ListNode::new(uuid::Uuid::new_v4(), placeholder_location());
     node.ordered = true;
     // The element is materialized: `start` and `reversed` hold the values
@@ -72,7 +70,7 @@ pub fn from_terms(
     realized: &Realized,
 ) -> typst_library::diag::SourceResult<(TermsNode, NodeRecord)> {
     let packed = terms.clone().pack();
-    let (mut record, _) = convert::make_record(engine, introspector, &packed, &[])?;
+    let mut record = convert::make_record(engine, introspector, &packed)?;
     let slots: Vec<_> = packed
         .location()
         .map(|location| realized.item_slots(location))

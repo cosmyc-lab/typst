@@ -56,7 +56,7 @@ pub fn convert(
     let packed = quote.clone().pack();
     // The quote's own record: its location, label and state. The edges of
     // its unrealized content are not the quote's.
-    let (mut record, _) = convert::make_record(engine, introspector, &packed, &[])?;
+    let mut record = convert::make_record(engine, introspector, &packed)?;
 
     let mut node = QuoteNode::new(id, placeholder_location());
     if let Some((text, mut edges)) = attribution {

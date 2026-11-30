@@ -21,7 +21,7 @@ pub fn convert(
     let location = placeholder_location();
     let packed = raw.clone().pack();
     // A code block carries no edges (spec §4: only texts hold them).
-    let (record, _) = convert::make_record(engine, introspector, &packed, &[])?;
+    let record = convert::make_record(engine, introspector, &packed)?;
 
     let mut node = CodeNode::new(id, text.into(), location);
     node.lang = lang;

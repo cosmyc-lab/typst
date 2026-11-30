@@ -1222,30 +1222,21 @@ pub fn metadata_at(
     crate::metadata::metadata_at(engine, introspector, location)
 }
 
-/// Build a node's record and the edges of its content. `markers` carries
-/// the text-span markers from the flat-text walk of the node's body
-/// (paragraph/heading); it is empty for non-flat nodes, whose marker
-/// *locations* are still captured (so their footnote/cite edges resolve)
-/// but whose `text_span`s stay `None` (ADR 0013).
-///
-/// The edges come back apart, in a `TextRecord` for the `Text` slot: the
-/// caller decides which text holds them (its own, or for a container the
-/// text of a paragraph inside it). The returned `NodeRecord` has no texts.
+/// Build a node's record: its location, label and the metadata in force
+/// there. The edges of its content are read with the text that holds them
+/// (see [`text_record`]); the record comes with no texts.
 pub fn make_record(
     engine: &mut Engine,
     introspector: &dyn Introspector,
     content: &Content,
-    markers: &[ExtractedMarker],
-) -> typst_library::diag::SourceResult<(NodeRecord, TextRecord)> {
+) -> typst_library::diag::SourceResult<NodeRecord> {
     let location = content.location();
     let label = content.label();
-    let text = text_record(content, markers);
     let state_metadata = match location {
         Some(loc) => metadata_at(engine, introspector, loc)?,
         None => serde_json::Map::new(),
     };
-    let record = NodeRecord { location, label, state_metadata, texts: Vec::new() };
-    Ok((record, text))
+    Ok(NodeRecord { location, label, state_metadata, texts: Vec::new() })
 }
 
 /// The edges of a text read from realized content, `extracted` by a walk:
@@ -1263,7 +1254,11 @@ pub fn extracted_record(content: &Content, extracted: &extract::Extracted) -> Te
 
 /// The edges of `content` in a `TextRecord` for the `Text` slot: every
 /// footnote, citation, reference and link it holds, with the spans
-/// `markers` gives them (see [`make_record`]).
+/// `markers` gives them. `markers` carries the text-span markers of the
+/// flat-text walk of the content (paragraph/heading); it is empty for
+/// non-flat nodes, whose marker *locations* are still captured (so their
+/// footnote/cite edges resolve) but whose `text_span`s stay `None`
+/// (ADR 0013).
 pub fn text_record(content: &Content, markers: &[ExtractedMarker]) -> TextRecord {
     let mut ref_targets = collect_ref_targets(content);
     ref_targets.dedup_by_key(|label| label.resolve());
@@ -1342,7 +1337,7 @@ fn math_cite_marker(cite: &Packed<CiteElem>) -> CiteMarker {
 /// Collect citation markers (location + form/supplement) occurring in
 /// `content`, in reading order — universally, from a full element traverse,
 /// so cites inside any node (including list items and table cells) produce
-/// an edge. Text spans are layered on separately in `make_record`.
+/// an edge. Text spans are layered on separately in `text_record`.
 fn collect_cite_markers(content: &Content) -> Vec<CiteMarker> {
     let mut markers = Vec::new();
     let _ = content.traverse(&mut |element| {

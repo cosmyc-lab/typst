@@ -133,7 +133,7 @@ pub fn convert(
 
     // The node's own record: its location and state. The marker's label is
     // the helper's, never the node's.
-    let (mut record, _) = convert::make_record(engine, introspector, content, &[])?;
+    let mut record = convert::make_record(engine, introspector, content)?;
     record.label = None;
 
     let id = uuid::Uuid::new_v4();
