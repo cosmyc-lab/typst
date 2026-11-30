@@ -21,7 +21,7 @@ use typst_utils::{PicoStr, Protected};
 
 use crate::emit::ancestry::Ancestry;
 use crate::emit::convert::{self, ConvertContext};
-use crate::emit::{pools, refs, shown_quotes};
+use crate::emit::{pools, refs, shown_quotes, spans};
 use crate::location::LocationAssigner;
 use crate::model::{
     BibEntry, CND_VERSION, Cnd, DocDate, DocMetadata, Footnote, SourceInfo,
@@ -200,6 +200,8 @@ fn convert_paged(
     // Containment is read off the laid-out frames: `Introspector::query`
     // returns a flat list, but the emit pipeline must know which located
     // elements sit inside a paragraph or inside page furniture.
+    // Spans are resolved through an index of each file, built once.
+    let _spans = spans::install();
     let mut ancestry = Ancestry::from_document(&paged, engine);
     // The extraction reads the quotation marks as the page shows them.
     let _shown_quotes = shown_quotes::install(ancestry.take_shown_quotes());

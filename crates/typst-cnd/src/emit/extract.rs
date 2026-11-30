@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::ops::{ControlFlow, Range};
 
 use ecow::EcoString;
-use typst_library::World;
 use typst_library::engine::Engine;
 use typst_library::foundations::{
     Content, Label, NativeElement, Packed, PlainText, SequenceElem, Style, StyleChain,
@@ -64,8 +63,7 @@ pub fn no_source(_: Span) -> Option<SpanSource> {
 /// a detached span or a file the world cannot give back.
 pub fn source_text(engine: &Engine, span: Span) -> Option<SpanSource> {
     let file = span.id()?;
-    let source = engine.world.source(file).ok()?;
-    let range = source.find(span)?.range();
+    let (source, range) = crate::emit::spans::find(engine.world, span)?;
     let text = source.text().get(range.clone())?.to_owned();
     Some(SpanSource { file, range, text })
 }

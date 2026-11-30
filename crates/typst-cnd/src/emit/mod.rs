@@ -14,4 +14,5 @@ pub mod reading_order;
 pub mod realized;
 pub mod refs;
 pub mod shown_quotes;
+pub mod spans;
 pub mod table;

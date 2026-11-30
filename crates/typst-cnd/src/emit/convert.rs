@@ -1,6 +1,7 @@
 use std::ops::ControlFlow;
 
 use ecow::{EcoString, eco_vec};
+use typst_library::World;
 use typst_library::engine::Engine;
 use typst_library::foundations::{
     Content, Label, NativeElement, Packed, Selector, StyleChain,
@@ -14,7 +15,6 @@ use typst_library::model::{
 };
 use typst_library::text::RawElem;
 use typst_library::visualize::ImageElem;
-use typst_library::{World, WorldExt};
 use typst_syntax::{FileId, Span};
 use uuid::Uuid;
 
@@ -385,7 +385,7 @@ struct SourceRange {
 
 fn source_range(engine: &Engine, span: Span) -> Option<SourceRange> {
     let file = span.id()?;
-    let range = engine.world.range(span)?;
+    let range = crate::emit::spans::range(engine.world, span)?;
     Some(SourceRange { file, start: range.start, end: range.end })
 }
 
@@ -1520,7 +1520,7 @@ pub fn figure_counter_label(
 /// element, kept as its `raw` when the model cannot express it.
 pub fn source_text(engine: &Engine, span: Span) -> Option<String> {
     let id = span.id()?;
-    let range = engine.world.range(span)?;
+    let range = crate::emit::spans::range(engine.world, span)?;
     let source = engine.world.source(id).ok()?;
     let text = source.text();
     let start = range.start.min(text.len());

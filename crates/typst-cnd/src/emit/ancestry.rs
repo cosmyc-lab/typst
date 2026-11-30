@@ -61,7 +61,6 @@ use std::ops::ControlFlow;
 
 use ecow::EcoString;
 use rustc_hash::{FxHashMap, FxHashSet};
-use typst_library::WorldExt;
 use typst_library::engine::Engine;
 use typst_library::foundations::{
     Content, NativeElement, SequenceElem, Smart, StyleChain,
@@ -1921,7 +1920,7 @@ struct SourceRange {
 
 fn source_range(engine: &Engine, span: Span) -> Option<SourceRange> {
     let file = span.id()?;
-    let range = engine.world.range(span)?;
+    let range = crate::emit::spans::range(engine.world, span)?;
     Some(SourceRange { file, start: range.start, end: range.end })
 }
 
