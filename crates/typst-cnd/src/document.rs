@@ -1,19 +1,23 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ecow::{EcoString, eco_vec};
+use comemo::Track;
+use ecow::{EcoString, EcoVec, eco_vec};
+use rustc_hash::FxHashSet;
+use typst::World;
 use typst_layout::{PagedDocument, PagedIntrospector, layout_document};
-use typst_library::diag::{SourceResult, error};
-use typst_library::engine::Engine;
+use typst_library::diag::{SourceDiagnostic, SourceResult, Warned, error};
+use typst_library::engine::{Engine, Route, Sink, Traced};
 use typst_library::format::DocumentFormatOptions;
 use typst_library::foundations::{
-    Content, Datetime, Label, Output, Selector, Smart, StyleChain, Target, Value,
+    Content, Datetime, Label, Output, Selector, Smart, StyleChain, Target, TargetElem,
+    Value,
 };
 use typst_library::introspection::Introspector;
 use typst_library::model::{Document, DocumentInfo};
 use typst_library::text::Locale;
 use typst_syntax::Span;
-use typst_utils::PicoStr;
+use typst_utils::{PicoStr, Protected};
 
 use crate::emit::ancestry::Ancestry;
 use crate::emit::convert::{self, ConvertContext};
@@ -86,7 +90,47 @@ impl Document for CndDocument {
     }
 }
 
-impl Output for CndDocument {
+/// Compile the world's main source into a CND document.
+///
+/// Typst lays the document out again until its introspections stabilize
+/// (see [`typst::compile`]); the layouts before the last one are discarded.
+/// The CND is read once, from the last one, as a PDF is written once from
+/// the pages the compilation ends with. The conversion queries the
+/// introspector of those pages through its engine as it does directly: the
+/// layout converged when the previous introspector answered every query
+/// of the last layout as the last one does.
+///
+/// Warnings are those of the compilation and of the conversion, each once.
+pub fn compile(world: &dyn World) -> Warned<SourceResult<CndDocument>> {
+    let Warned { output, warnings } = typst::compile::<Laid>(world);
+    let laid = match output {
+        Ok(laid) => laid,
+        Err(errors) => return Warned { output: Err(errors), warnings },
+    };
+
+    // One sink for both, so that a warning the conversion repeats is kept
+    // once, as within a compilation.
+    let mut sink = Sink::new();
+    for warning in warnings {
+        sink.warn(warning);
+    }
+    let output = convert_laid(world, laid, &mut sink).map_err(deduplicate);
+    let delayed = sink.delayed();
+    let output = match output {
+        Ok(_) if !delayed.is_empty() => Err(deduplicate(delayed)),
+        output => output,
+    };
+    Warned { output, warnings: sink.warnings() }
+}
+
+/// The paged layout a CND is read from, and the content it was laid out
+/// from: the output of each layout iteration of [`compile`].
+struct Laid {
+    paged: PagedDocument,
+    content: Content,
+}
+
+impl Output for Laid {
     fn target() -> Target {
         Target::Paged
     }
@@ -97,68 +141,114 @@ impl Output for CndDocument {
         styles: StyleChain,
     ) -> SourceResult<Self> {
         let paged = layout_document(engine, content, styles)?;
-        let introspector = paged.introspector().clone();
-        let info = paged.info().clone();
-        let lang = doc_lang(&info, styles);
-        let options = paged.options().clone();
-
-        // Containment is read off the laid-out frames: `Introspector::query`
-        // returns a flat list, but the emit pipeline must know which located
-        // elements sit inside a paragraph or inside page furniture.
-        let mut ancestry = Ancestry::from_document(&paged, engine);
-        // The extraction reads the quotation marks as the page shows them.
-        let _shown_quotes = shown_quotes::install(ancestry.take_shown_quotes());
-
-        let mut ctx = realize_and_convert(
-            engine,
-            introspector.as_ref(),
-            content,
-            styles,
-            lang.clone(),
-            &ancestry,
-        )?;
-        ctx.artifact_locations = ancestry.artifact_locations().clone();
-        refs::rebuild_label_index(&mut ctx, introspector.as_ref());
-        convert::apply_metadata(&mut ctx);
-
-        // Bibliography pool must precede cross-reference resolution so a
-        // `@key` citation (a RefElem) is kept out of the `refs` index.
-        pools::build_bibliography_pool(engine, introspector.as_ref(), &mut ctx)?;
-        refs::resolve_refs(&mut ctx, introspector.as_ref());
-
-        // `links` (ADR 0024, cnd-sdk): a label/location `LinkElem` folds
-        // into the same `refs` edges above; needs `ctx.label_to_id`/
-        // `ctx.location_to_id`, already built by `rebuild_label_index`.
-        refs::resolve_links(&mut ctx, introspector.as_ref());
-
-        // Out-of-tree typed edges (proposal 0004): footnote + citation
-        // markers were captured per node during conversion (as introspection
-        // tags, since the realized flow keeps only rendered markers); resolve
-        // them to FootnoteRef/CiteRef edges against the pools.
-        pools::resolve_footnotes(engine, introspector.as_ref(), &ancestry, &mut ctx)?;
-        pools::resolve_cite_edges(&mut ctx, &ancestry);
-
-        let mut footnotes = ctx.footnotes;
-        let bibliography = ctx.bibliography;
-        let mut nodes = ctx.roots;
-        let mut assigner = LocationAssigner::new(introspector.clone(), ctx.records);
-        assigner.assign_all(&mut nodes, &mut footnotes);
-
-        Ok(Self {
-            info,
-            lang,
-            nodes,
-            bibliography,
-            footnotes,
-            introspector,
-            options,
-            paged,
-        })
+        Ok(Self { paged, content: content.clone() })
     }
 
     fn introspector(&self) -> &dyn Introspector {
-        self.introspector.as_ref()
+        self.paged.introspector().as_ref()
     }
+}
+
+/// Read the CND of a converged layout, with an engine set up as
+/// [`typst::compile`] sets up the one of its last iteration, the layout's
+/// own introspector standing in for the previous one.
+fn convert_laid(
+    world: &dyn World,
+    laid: Laid,
+    sink: &mut Sink,
+) -> SourceResult<CndDocument> {
+    let library = world.library();
+    let base = StyleChain::new(&library.styles);
+    let target = TargetElem::target.set(Target::Paged).wrap();
+    let styles = base.chain(&target);
+    let introspector = laid.paged.introspector().clone();
+    let traced = Traced::default();
+    let mut engine = Engine {
+        library,
+        world: world.track(),
+        introspector: Protected::new(
+            (introspector.as_ref() as &dyn Introspector).track(),
+        ),
+        traced: traced.track(),
+        sink: sink.track_mut(),
+        route: Route::default(),
+    };
+    convert_paged(&mut engine, laid.paged, &laid.content, styles)
+}
+
+/// Deduplicate diagnostics, as [`typst::compile`] does.
+fn deduplicate(mut diags: EcoVec<SourceDiagnostic>) -> EcoVec<SourceDiagnostic> {
+    let mut unique = FxHashSet::default();
+    diags
+        .retain(|diag| unique.insert(typst_utils::hash128(&(&diag.span, &diag.message))));
+    diags
+}
+
+/// Read the CND of the laid-out `paged`.
+#[typst_macros::time(name = "cnd conversion")]
+fn convert_paged(
+    engine: &mut Engine,
+    paged: PagedDocument,
+    content: &Content,
+    styles: StyleChain,
+) -> SourceResult<CndDocument> {
+    let introspector = paged.introspector().clone();
+    let info = paged.info().clone();
+    let lang = doc_lang(&info, styles);
+    let options = paged.options().clone();
+
+    // Containment is read off the laid-out frames: `Introspector::query`
+    // returns a flat list, but the emit pipeline must know which located
+    // elements sit inside a paragraph or inside page furniture.
+    let mut ancestry = Ancestry::from_document(&paged, engine);
+    // The extraction reads the quotation marks as the page shows them.
+    let _shown_quotes = shown_quotes::install(ancestry.take_shown_quotes());
+
+    let mut ctx = realize_and_convert(
+        engine,
+        introspector.as_ref(),
+        content,
+        styles,
+        lang.clone(),
+        &ancestry,
+    )?;
+    ctx.artifact_locations = ancestry.artifact_locations().clone();
+    refs::rebuild_label_index(&mut ctx, introspector.as_ref());
+    convert::apply_metadata(&mut ctx);
+
+    // Bibliography pool must precede cross-reference resolution so a
+    // `@key` citation (a RefElem) is kept out of the `refs` index.
+    pools::build_bibliography_pool(engine, introspector.as_ref(), &mut ctx)?;
+    refs::resolve_refs(&mut ctx, introspector.as_ref());
+
+    // `links` (ADR 0024, cnd-sdk): a label/location `LinkElem` folds
+    // into the same `refs` edges above; needs `ctx.label_to_id`/
+    // `ctx.location_to_id`, already built by `rebuild_label_index`.
+    refs::resolve_links(&mut ctx, introspector.as_ref());
+
+    // Out-of-tree typed edges (proposal 0004): footnote + citation
+    // markers were captured per node during conversion (as introspection
+    // tags, since the realized flow keeps only rendered markers); resolve
+    // them to FootnoteRef/CiteRef edges against the pools.
+    pools::resolve_footnotes(engine, introspector.as_ref(), &ancestry, &mut ctx)?;
+    pools::resolve_cite_edges(&mut ctx, &ancestry);
+
+    let mut footnotes = ctx.footnotes;
+    let bibliography = ctx.bibliography;
+    let mut nodes = ctx.roots;
+    let mut assigner = LocationAssigner::new(introspector.clone(), ctx.records);
+    assigner.assign_all(&mut nodes, &mut footnotes);
+
+    Ok(CndDocument {
+        info,
+        lang,
+        nodes,
+        bibliography,
+        footnotes,
+        introspector,
+        options,
+        paged,
+    })
 }
 
 fn realize_and_convert(
@@ -192,13 +282,17 @@ fn doc_lang(info: &DocumentInfo, styles: StyleChain) -> EcoString {
     }
 }
 
-/// Produce a CND document from content (used internally by `Output::create`).
+/// Lay `content` out and read its CND, under an engine of the caller's.
+///
+/// For a caller driving its own compilation: [`compile`] runs the layout
+/// until its introspections stabilize, and reads the CND once.
 pub fn cnd_document(
     engine: &mut Engine,
     content: &Content,
     styles: StyleChain,
 ) -> SourceResult<CndDocument> {
-    CndDocument::create(engine, content, styles)
+    let paged = layout_document(engine, content, styles)?;
+    convert_paged(engine, paged, content, styles)
 }
 
 /// Build a CND from a compiled document.

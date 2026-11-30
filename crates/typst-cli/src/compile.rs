@@ -382,8 +382,7 @@ fn compile_and_export(
         OutputFormat::Bundle => typst::compile::<Bundle>(world)
             .and_then(|bundle| export_bundle(bundle, config)),
         OutputFormat::Cnd => {
-            let Warned { output, mut warnings } =
-                typst::compile::<typst_cnd::CndDocument>(&*world);
+            let Warned { output, mut warnings } = typst_cnd::compile(&*world);
             let result = output.and_then(|document| {
                 export_cnd(&document, world, config)?;
                 warnings.extend(export_cnd_renders(&document, config));

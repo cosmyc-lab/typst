@@ -140,7 +140,7 @@ fn cnd_format_matches_the_standalone_exporter_on_every_example() {
             false,
         )
         .unwrap();
-        let document = typst::compile::<typst_cnd::CndDocument>(&world)
+        let document = typst_cnd::compile(&world)
             .output
             .unwrap_or_else(|errors| panic!("{}: {errors:?}", path.display()));
         let expected = typst_cnd::cnd_to_json(&typst_cnd::cnd_from_document(

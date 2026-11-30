@@ -58,7 +58,7 @@ pub fn compile_example(name: &str) -> CndDocument {
     let world = CndWorld::new(&path).unwrap_or_else(|err| {
         panic!("failed to initialize world for {}: {err:?}", path.display())
     });
-    let warned = typst::compile::<CndDocument>(&world);
+    let warned = typst_cnd::compile(&world);
     for warning in &warned.warnings {
         eprintln!("warning: {warning:?}");
     }
