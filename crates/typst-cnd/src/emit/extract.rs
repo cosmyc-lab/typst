@@ -202,19 +202,24 @@ fn linear_part(content: &Content) -> String {
     if text.chars().count() > 1 { format!("({text})") } else { text }
 }
 
-/// Whether the text realized inside `content` was all excluded — every word
-/// of it sits inside an element emitted as its own node or inside a PDF
-/// artifact — leaving nothing of its own.
+/// The rich text of a paragraph's `content` ([`extract_rich`]), and whether
+/// the text realized inside it was all excluded — every word of it sits
+/// inside an element emitted as its own node or inside a PDF artifact —
+/// leaving nothing of its own, both from one walk.
 ///
 /// Content that was empty to begin with is not "emptied": with no exclusion
 /// at all this is `false`, so a paragraph that never held text keeps
 /// whatever handling it had before exclusion existed. An inline equation
 /// counts as text: its source, read through `source`.
-pub fn is_emptied_by_exclusion(content: &Content, source: SourceLookup<'_>) -> bool {
+pub fn extract_paragraph(
+    content: &Content,
+    source: SourceLookup<'_>,
+) -> (Extracted, bool) {
     let mut out = EcoString::new();
     let mut ctx = MarkerCtx { source: Some(source), ..MarkerCtx::default() };
     walk(content, &mut out, &mut ctx);
-    ctx.excluded_any && out.trim().is_empty()
+    let emptied = ctx.excluded_any && out.trim().is_empty();
+    (finish(out, ctx, false), emptied)
 }
 
 /// The mark kind an element's realized text carries (spec §4.1), if any.

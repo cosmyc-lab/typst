@@ -748,16 +748,24 @@ pub fn convert_from_introspector(
         // no node (a PDF artifact) has nothing of its own left.
         // An inline equation's text is its source, so a paragraph holding
         // only `$z$` is kept.
+        //
+        // The text is read once, where the page laid it out (its own scope,
+        // as when it is converted), and kept for the paragraph's node.
         let source = |span| extract::source_text(engine, span);
         let body = realized.paragraph_body(loc).unwrap_or(&par.body);
-        if extract::is_emptied_by_exclusion(body, &source) {
+        let (extracted, emptied) = {
+            let _scoped = crate::emit::shown_quotes::within(&[loc]);
+            extract::extract_paragraph(body, &source)
+        };
+        if emptied {
             continue;
         }
         // A paragraph with no text at all — a `box` holding a shape, say —
         // says nothing.
-        if extract::extract_rich(body, &source).value.trim().is_empty() {
+        if extracted.value.trim().is_empty() {
             continue;
         }
+        realized.keep_extracted(loc, extracted);
         items.push((loc, elem));
     }
 

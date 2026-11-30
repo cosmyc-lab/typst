@@ -64,6 +64,8 @@
 //! or several paragraphs is not spliced: the paragraph holding it keeps
 //! the body as written, its edges span-less.
 
+use std::cell::RefCell;
+
 use ecow::EcoString;
 use rustc_hash::{FxHashMap, FxHashSet};
 use typst_library::engine::Engine;
@@ -77,7 +79,7 @@ use typst_syntax::Span;
 
 use crate::emit::ancestry::Ancestry;
 use crate::emit::convert::{self, TextRecord};
-use crate::emit::extract::{self, Reading};
+use crate::emit::extract::{self, Extracted, Reading};
 use crate::model::RichText;
 
 /// The document's realized paragraphs, inline boxes spliced in, and the
@@ -100,6 +102,9 @@ pub struct Realized<'a> {
     attributions: FxHashMap<Location, Location>,
     /// The document's language: a text's is written only where it differs.
     doc_lang: EcoString,
+    /// The text of each paragraph kept as a node, read when it was told
+    /// apart from those that are not, until its node takes it.
+    extracted: RefCell<FxHashMap<Location, Extracted>>,
 }
 
 impl<'a> Realized<'a> {
@@ -165,7 +170,18 @@ impl<'a> Realized<'a> {
             captions,
             attributions: FxHashMap::default(),
             doc_lang,
+            extracted: RefCell::default(),
         }
+    }
+
+    /// Keep the text read off the paragraph at `location` for its node.
+    pub fn keep_extracted(&mut self, location: Location, extracted: Extracted) {
+        self.extracted.get_mut().insert(location, extracted);
+    }
+
+    /// The text kept for the paragraph at `location`, handed over once.
+    pub fn take_extracted(&self, location: Location) -> Option<Extracted> {
+        self.extracted.borrow_mut().remove(&location)
     }
 
     /// The body of the paragraph at `location` as a paragraph node reads
