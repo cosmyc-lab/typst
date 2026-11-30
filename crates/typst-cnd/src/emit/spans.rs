@@ -12,6 +12,10 @@
 //! The index is handed to the lookups through a thread-local ([`install`]),
 //! as they are made from many places with no shared context; without one,
 //! or for a file whose numbering is not in order, they walk the tree.
+//!
+//! A lookup through the index makes no tracked call to the world once its
+//! file is indexed: functions that resolve spans must never be
+//! `#[comemo::memoize]`d, a cached result would not know the source it read.
 
 use std::cell::RefCell;
 use std::ops::Range;
