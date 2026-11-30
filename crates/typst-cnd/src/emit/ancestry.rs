@@ -255,6 +255,7 @@ pub struct Ancestry {
 
 impl Ancestry {
     /// Reconstruct ancestry from a laid-out document's frames.
+    #[typst_macros::time(name = "cnd ancestry")]
     pub fn from_document(paged: &typst_layout::PagedDocument, engine: &Engine) -> Self {
         let mut ancestry = Self::default();
         let mut found = Vec::new();

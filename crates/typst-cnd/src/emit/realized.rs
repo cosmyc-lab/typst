@@ -103,6 +103,7 @@ pub struct Realized<'a> {
 }
 
 impl<'a> Realized<'a> {
+    #[typst_macros::time(name = "cnd realized paragraphs")]
     pub fn new(
         introspector: &dyn Introspector,
         ancestry: &'a Ancestry,

@@ -548,6 +548,7 @@ fn is_routed(ancestry: &Ancestry, location: Location) -> bool {
 }
 
 /// Build CND nodes from introspector queries (post-layout, stable locations).
+#[typst_macros::time(name = "cnd nodes")]
 pub fn convert_from_introspector(
     engine: &mut Engine,
     introspector: &dyn Introspector,
