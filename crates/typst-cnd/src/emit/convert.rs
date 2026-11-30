@@ -750,7 +750,9 @@ pub fn convert_from_introspector(
         // only `$z$` is kept.
         //
         // The text is read once, where the page laid it out (its own scope,
-        // as when it is converted), and kept for the paragraph's node.
+        // as when it is converted), and kept for the paragraph's node. The
+        // two tests below thus read the quotation marks as the page shows
+        // them, deliberately: they agree with the node's text.
         let source = |span| extract::source_text(engine, span);
         let body = realized.paragraph_body(loc).unwrap_or(&par.body);
         let (extracted, emptied) = {

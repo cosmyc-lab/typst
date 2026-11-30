@@ -184,6 +184,80 @@ mod tests {
         }
     }
 
+    /// `range` and `find` answer as `WorldExt::range` and `Source::find`
+    /// do, for numbered, range and detached spans and a file that cannot be
+    /// read, with and without an index installed; a guard dropped puts the
+    /// previous index back.
+    #[test]
+    fn lookups_answer_as_the_world_does_with_or_without_an_index() {
+        use comemo::Track;
+        use typst_library::WorldExt;
+
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/minimal.typ");
+        let world = crate::world::CndWorld::new_with_options(
+            &path,
+            typst_library::foundations::Dict::default(),
+            false,
+        )
+        .unwrap();
+        let world: &dyn World = &world;
+        let id = world.main();
+        let source = world.source(id).unwrap();
+        let missing = FileId::new_for_test("missing.typ");
+        let mut spans = Vec::new();
+        collect(&LinkedNode::new(source.root()), &mut spans);
+        let len = source.text().len();
+        spans.extend([
+            Span::detached(),
+            range_span(id, 0..len),
+            range_span(id, 1..2),
+            range_span(missing, 0..4),
+        ]);
+
+        let check = || {
+            for &span in &spans {
+                assert_eq!(range(world.track(), span), world.range(span), "{span:?}");
+                let walked = span.id().and_then(|file| {
+                    let source = world.source(file).ok()?;
+                    let range = source.find(span)?.range();
+                    Some((source.id(), range))
+                });
+                let found =
+                    find(world.track(), span).map(|(source, range)| (source.id(), range));
+                assert_eq!(found, walked, "{span:?}");
+            }
+        };
+        check();
+        let _outer = install();
+        check();
+        let indexed = || {
+            INDEX.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .is_some_and(|index| index.files.contains_key(&id))
+            })
+        };
+        assert!(indexed());
+        {
+            let _inner = install();
+            assert!(!indexed());
+            check();
+        }
+        assert!(indexed());
+    }
+
+    /// A span of the raw byte `range` in file `id`. `Span`'s constructor is
+    /// private: this packs one as `typst-syntax` lays it out (the file id
+    /// above 48 bits, the range's two 23-bit ends above `2^47 + 2^46`).
+    fn range_span(id: FileId, range: Range<usize>) -> Span {
+        let ends = ((range.start as u64) << 23) | range.end as u64;
+        let raw = (u64::from(id.into_raw().get()) << 48) | ((1 << 47) + (1 << 46) + ends);
+        let span = Span::from_raw(std::num::NonZeroU64::new(raw).unwrap());
+        assert!(matches!(span.get(), SpanKind::Range { range: r, .. } if r == range));
+        span
+    }
+
     fn collect(node: &LinkedNode, out: &mut Vec<Span>) {
         out.push(node.span());
         for child in node.children() {

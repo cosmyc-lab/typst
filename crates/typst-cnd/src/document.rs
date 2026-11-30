@@ -101,6 +101,11 @@ impl Document for CndDocument {
 /// of the last layout as the last one does.
 ///
 /// Warnings are those of the compilation and of the conversion, each once.
+///
+/// A document whose layout does not converge within Typst's iteration limit
+/// is read from its last layout. The conversion's own introspections are
+/// not part of the convergence analysis, and its warnings come after the
+/// ones that analysis gives.
 pub fn compile(world: &dyn World) -> Warned<SourceResult<CndDocument>> {
     let Warned { output, warnings } = typst::compile::<Laid>(world);
     let laid = match output {
@@ -152,6 +157,9 @@ impl Output for Laid {
 /// Read the CND of a converged layout, with an engine set up as
 /// [`typst::compile`] sets up the one of its last iteration, the layout's
 /// own introspector standing in for the previous one.
+///
+/// Keep in sync with `compile_impl` in `crates/typst/src/lib.rs`: the
+/// styles, the tracers and the route it gives its engine.
 fn convert_laid(
     world: &dyn World,
     laid: Laid,
@@ -176,7 +184,8 @@ fn convert_laid(
     convert_paged(&mut engine, laid.paged, &laid.content, styles)
 }
 
-/// Deduplicate diagnostics, as [`typst::compile`] does.
+/// Deduplicate diagnostics, as [`typst::compile`] does (a copy of its
+/// private `deduplicate`, in `crates/typst/src/lib.rs`; keep in sync).
 fn deduplicate(mut diags: EcoVec<SourceDiagnostic>) -> EcoVec<SourceDiagnostic> {
     let mut unique = FxHashSet::default();
     diags
