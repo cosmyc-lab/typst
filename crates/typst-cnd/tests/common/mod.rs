@@ -728,3 +728,17 @@ pub fn heading_by_label<'a>(
         _ => panic!("no heading <{label}>"),
     }
 }
+
+/// The CND of a Typst source written for one test: it goes in a temporary
+/// directory of its own, so a test needs no example file.
+pub fn cnd_for_source(source: &str) -> Cnd {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("main.typ");
+    std::fs::write(&path, source).expect("write source");
+    let world = CndWorld::new(&path).expect("world");
+    let warned = typst_cnd::compile(&world);
+    let doc = warned
+        .output
+        .unwrap_or_else(|errors| panic!("compile failed: {errors:?}"));
+    cnd_from_document(&doc, source_info(&world), built_at_now())
+}
