@@ -840,10 +840,11 @@ pub fn cnd_for_source(source: &str) -> Cnd {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("main.typ");
     std::fs::write(&path, source).expect("write source");
-    let world = CndWorld::new(&path).expect("world");
+    let mut world = CndWorld::new(&path).expect("world");
     let warned = typst_cnd::compile(&world);
     let doc = warned
         .output
         .unwrap_or_else(|errors| panic!("compile failed: {errors:?}"));
-    cnd_from_document(&doc, source_info(&world), built_at_now())
+    let read = world.input_files();
+    cnd_from_document(&doc, source_info(&world, read), built_at_now())
 }
