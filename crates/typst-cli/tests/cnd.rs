@@ -218,6 +218,10 @@ fn cnd_source_hash_covers_sys_inputs_and_matches_the_library() {
 /// the standalone binary uses. System fonts are off on both sides: the two
 /// entry points discover them in a different order, which is a font-setup
 /// difference, not an exporter one.
+///
+/// Examples that import a `@local` package are left out: that package ships
+/// in the typst-cnd test fixtures, which only typst-cnd's own test world
+/// serves, so neither entry point here can resolve it.
 #[test]
 fn cnd_format_matches_the_standalone_exporter_on_every_example() {
     let examples =
@@ -226,6 +230,9 @@ fn cnd_format_matches_the_standalone_exporter_on_every_example() {
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "typ"))
+        .filter(|path| {
+            !std::fs::read_to_string(path).unwrap().contains("#import \"@local/")
+        })
         .collect();
     files.sort();
     assert!(files.len() >= 9, "expected the example suite, found {}", files.len());
