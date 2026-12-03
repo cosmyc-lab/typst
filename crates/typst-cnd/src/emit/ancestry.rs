@@ -57,6 +57,7 @@
 //! [`Feature::CndSemantics`]: typst_library::Feature::CndSemantics
 
 use std::cell::OnceCell;
+use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 
 use ecow::EcoString;
@@ -231,6 +232,13 @@ pub struct Ancestry {
     /// For each element made of text (see [`is_text_node`]), the locales
     /// its glyphs are set in, with how many glyphs each, in the order met.
     locales: FxHashMap<Location, Vec<(Locale, usize)>>,
+    /// The locales of every glyph laid out outside an artifact, counted once
+    /// per glyph run, with how many glyphs each, in the order met (see
+    /// [`Ancestry::majority_lang`]).
+    doc_locales: Vec<(Locale, usize)>,
+    /// The text element holding the document's first glyph laid out outside
+    /// an artifact, in frame order (see [`Ancestry::first_text_lang`]).
+    first_text: Option<Location>,
     /// The paragraphs a label text is laid out in, in layout order, by the
     /// node that owns it: a heading's by the heading, a figure's caption by
     /// the figure, an admonition's printed title by its start marker (see
@@ -251,6 +259,12 @@ pub struct Ancestry {
     /// The start markers whose printed title an enclosing paragraph
     /// renders.
     covered_titles: FxHashSet<Location>,
+    /// The page each element that only wraps floats is drawn on, see
+    /// [`Ancestry::into_drawn_pages`].
+    drawn_pages: FxHashMap<Location, NonZeroUsize>,
+    /// The headings the outline or the bibliography prints as its title
+    /// (see [`Ancestry::is_generated_title`]).
+    generated_titles: FxHashSet<Location>,
 }
 
 impl Ancestry {
@@ -265,6 +279,8 @@ impl Ancestry {
         }
         let floats = Floats::new(found);
         let places = FloatPlaces::of(paged);
+        let frames: Vec<&Frame> = paged.pages().iter().map(|page| &page.frame).collect();
+        ancestry.drawn_pages = places.wrapper_pages(&frames);
         for elem in paged.introspector().query(&FootnoteEntry::ELEM.select()) {
             let Some(entry) = elem.to_packed::<FootnoteEntry>() else { continue };
             if let Some(note) = entry.note.location() {
@@ -451,6 +467,18 @@ impl Ancestry {
         self.in_artifact.contains(&location)
     }
 
+    /// The page each element that only wraps floats is drawn on, when it
+    /// differs from where its tags sit.
+    ///
+    /// A floating figure is a `place` wrapped in the figure's tags: both
+    /// sit where the figure is written, while the body is drawn at the top
+    /// or bottom of a page that may be another one. The element begins on
+    /// the earliest page one of its floats' bodies is drawn on. What is
+    /// laid out in a float's body already has the page it is drawn on.
+    pub fn into_drawn_pages(self) -> FxHashMap<Location, NonZeroUsize> {
+        self.drawn_pages
+    }
+
     /// Every location inside a PDF artifact.
     pub fn artifact_locations(&self) -> &FxHashSet<Location> {
         &self.in_artifact
@@ -510,6 +538,13 @@ impl Ancestry {
         self.absorbed.contains(&location) || self.is_artifact(location)
     }
 
+    /// Whether the heading at `location` is the title the outline or the
+    /// bibliography prints: it is no node unless body content follows it in
+    /// its section (see `convert::drop_empty_generated_titles`).
+    pub fn is_generated_title(&self, location: Location) -> bool {
+        self.generated_titles.contains(&location)
+    }
+
     /// Note that an element that may become a node is laid out in the body
     /// of the figure at `figure`, inside a `place` that does not float,
     /// written in the body, when `placed`.
@@ -551,13 +586,23 @@ impl Ancestry {
                 }
             }
         }
-        let mut best: Option<(Locale, usize)> = None;
-        for (locale, count) in counts {
-            if best.is_none_or(|(_, most)| count > most) {
-                best = Some((locale, count));
-            }
-        }
-        best.map(|(locale, _)| locale.rfc_3066())
+        majority(&counts)
+    }
+
+    /// The language most of the document's glyphs are set in, page
+    /// furniture and other artifacts left out, the first one met on a tie
+    /// (as in [`Ancestry::lang_of`]). `None` when the document lays out no
+    /// glyph.
+    pub fn majority_lang(&self) -> Option<EcoString> {
+        majority(&self.doc_locales)
+    }
+
+    /// The language of the document's first text (see
+    /// [`Ancestry::lang_of`]): the innermost element whose locales are
+    /// counted around the first glyph laid out outside an artifact, in frame
+    /// order. `None` when there is no such glyph.
+    pub fn first_text_lang(&self) -> Option<EcoString> {
+        self.lang_of(self.first_text?)
     }
 
     /// Whether the figure at `figure` is a drawing (cnd-sdk spec §6.7): its
@@ -574,6 +619,17 @@ impl Ancestry {
             || (!self.figures_with_nodes.contains(&figure)
                 && !self.figures_with_artifacts.contains(&figure))
     }
+}
+
+/// The locale counted most often in `counts`, the first one met on a tie.
+fn majority(counts: &[(Locale, usize)]) -> Option<EcoString> {
+    let mut best: Option<(Locale, usize)> = None;
+    for &(locale, count) in counts {
+        if best.is_none_or(|(_, most)| count > most) {
+            best = Some((locale, count));
+        }
+    }
+    best.map(|(locale, _)| locale.rfc_3066())
 }
 
 /// Whether a paragraph laid out inside `inner` is absorbed (see
@@ -1073,6 +1129,9 @@ struct Open {
     /// admonition's printed title — the node that owns the text (see
     /// [`Ancestry::label_pars`]).
     label_of: Option<Location>,
+    /// Whether it is the outline or the bibliography, whose heading is
+    /// printed by it (see [`Ancestry::is_generated_title`]).
+    prints_title: bool,
     /// Whether it owns item slots (see [`owns_items`]).
     owns_items: bool,
     /// Whether it owns cell slots (see [`owns_cells`]).
@@ -1330,6 +1389,124 @@ impl FloatPlaces {
     }
 }
 
+impl FloatPlaces {
+    /// The page each element whose tags hold floats and nothing drawn
+    /// begins on: the earliest page its floats' bodies are drawn on (see
+    /// [`Ancestry::into_drawn_pages`]).
+    fn wrapper_pages(&self, pages: &[&Frame]) -> FxHashMap<Location, NonZeroUsize> {
+        let mut found = FxHashMap::default();
+        if self.all.is_empty() {
+            return found;
+        }
+        let mut bodies = FxHashMap::default();
+        for (index, frame) in pages.iter().enumerate() {
+            let number = NonZeroUsize::new(index + 1).unwrap();
+            self.bodies(frame, number, &mut bodies);
+        }
+        // Tags stay open across pages, as in `walk`.
+        let mut open = Vec::new();
+        for frame in pages {
+            self.wrappers(frame, &bodies, &mut open, &mut found);
+        }
+        found
+    }
+
+    /// The page each float's body is first drawn on.
+    fn bodies(
+        &self,
+        frame: &Frame,
+        page: NonZeroUsize,
+        bodies: &mut FxHashMap<Location, NonZeroUsize>,
+    ) {
+        for (_, item) in frame.items() {
+            if let FrameItem::Group(group) = item {
+                if let Some(parent) = group.parent
+                    && self.all.contains(&parent.location)
+                {
+                    bodies.entry(parent.location).or_insert(page);
+                }
+                self.bodies(&group.frame, page, bodies);
+            }
+        }
+    }
+
+    /// Walk the tags of `frame`, settling each element that closes with
+    /// floats in it and nothing drawn. A float's body is drawn apart from
+    /// where it is written, so it is walked on a stack of its own: neither
+    /// does it draw into what is open around it, nor does what opens in it
+    /// wrap the float. Anything else drawn while an element is open counts,
+    /// page furniture and footnote entries included: an element whose tags
+    /// straddle a page break with such content between them keeps the
+    /// introspector's page.
+    fn wrappers(
+        &self,
+        frame: &Frame,
+        bodies: &FxHashMap<Location, NonZeroUsize>,
+        open: &mut Vec<Wrapper>,
+        pages: &mut FxHashMap<Location, NonZeroUsize>,
+    ) {
+        for (_, item) in frame.items() {
+            match item {
+                FrameItem::Group(group) => match group.parent {
+                    Some(parent) if self.all.contains(&parent.location) => {
+                        let mut own = Vec::new();
+                        self.wrappers(&group.frame, bodies, &mut own, pages);
+                    }
+                    _ => self.wrappers(&group.frame, bodies, open, pages),
+                },
+                FrameItem::Tag(Tag::Start(inner, _)) => {
+                    let Some(location) = inner.location() else { continue };
+                    open.push(Wrapper { location, floats: Vec::new(), draws: false });
+                }
+                FrameItem::Tag(Tag::End(location, ..)) => {
+                    let Some(index) =
+                        open.iter().rposition(|open| open.location == *location)
+                    else {
+                        continue;
+                    };
+                    // What opened inside and never closed closes with it.
+                    while open.len() > index {
+                        let closed = open.pop().unwrap();
+                        // The float written first is not always drawn first:
+                        // a float spanning the columns can be drawn on the
+                        // page before its tags.
+                        if !closed.draws
+                            && let Some(page) = closed
+                                .floats
+                                .iter()
+                                .filter_map(|float| bodies.get(float))
+                                .min()
+                        {
+                            pages.insert(closed.location, *page);
+                        }
+                        if let Some(outer) = open.last_mut() {
+                            outer.draws |= closed.draws;
+                            if self.all.contains(&closed.location) {
+                                outer.floats.push(closed.location);
+                            }
+                            outer.floats.extend(closed.floats);
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(innermost) = open.last_mut() {
+                        innermost.draws = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An element open while [`FloatPlaces::wrappers`] walks the tags.
+struct Wrapper {
+    location: Location,
+    /// The floats written inside it so far, in order.
+    floats: Vec<Location>,
+    /// Whether anything is drawn inside it, its floats' bodies aside.
+    draws: bool,
+}
+
 /// Where frame content is drawn, as far as decoration goes (cnd-sdk spec §2,
 /// "Decorative content").
 ///
@@ -1431,6 +1608,11 @@ fn walk(
             FrameItem::Tag(Tag::Start(inner, flags)) => {
                 let Some(location) = inner.location() else { continue };
                 let is_par = inner.elem() == ParElem::ELEM;
+                if inner.elem() == HeadingElem::ELEM
+                    && stack.iter().any(|open| open.prints_title)
+                {
+                    ancestry.generated_titles.insert(location);
+                }
                 if inner.elem() == GridElem::ELEM
                     && ancestry.grid_locations.insert(location)
                 {
@@ -1723,6 +1905,8 @@ fn walk(
                     title_of: label_owner.filter(|_| admonition::is_title(inner)),
                     absorbs: absorbs(inner),
                     label_of,
+                    prints_title: inner.elem() == OutlineElem::ELEM
+                        || inner.elem() == BibliographyElem::ELEM,
                     owns_items: owns_items(inner),
                     owns_cells: owns_cells(inner),
                     footer_start: footer_start(inner),
@@ -1807,6 +1991,20 @@ fn walk(
                 ancestry.shown_quotes.record(text, &scopes);
                 let in_artifact = scope.in_artifact(stack);
                 let locale = Locale::new(text.lang, text.region);
+                if !in_artifact {
+                    if ancestry.first_text.is_none() {
+                        ancestry.first_text = stack
+                            .iter()
+                            .rev()
+                            .find(|open| open.counts_locale)
+                            .map(|open| open.location);
+                    }
+                    let counts = &mut ancestry.doc_locales;
+                    match counts.iter_mut().find(|(known, _)| *known == locale) {
+                        Some((_, count)) => *count += text.glyphs.len(),
+                        None => counts.push((locale, text.glyphs.len())),
+                    }
+                }
                 for open in stack.iter_mut() {
                     if open.is_text_node {
                         if in_artifact {
@@ -2109,7 +2307,63 @@ fn normalized_text(content: &Content) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{occurs_as_words, words};
+    use rustc_hash::FxHashSet;
+    use std::num::NonZeroUsize;
+    use typst_library::foundations::Content;
+    use typst_library::introspection::{Location, Tag, TagFlags};
+    use typst_library::layout::{
+        Frame, FrameItem, FrameParent, GroupItem, Inherit, Point, Size,
+    };
+
+    use super::{FloatPlaces, occurs_as_words, words};
+
+    const FLAGS: TagFlags = TagFlags { introspectable: true, tagged: false };
+
+    fn start(frame: &mut Frame, location: Location) {
+        let content = Content::empty().located(location);
+        frame.push(Point::zero(), FrameItem::Tag(Tag::Start(content, FLAGS)));
+    }
+
+    fn end(frame: &mut Frame, location: Location) {
+        frame.push(Point::zero(), FrameItem::Tag(Tag::End(location, 0, FLAGS)));
+    }
+
+    /// A float's body, drawn in a group whose logical parent is its place.
+    fn body(frame: &mut Frame, place: Location) {
+        let mut group = GroupItem::new(Frame::soft(Size::zero()));
+        group.parent = Some(FrameParent::new(place, Inherit::Yes));
+        frame.push(Point::zero(), FrameItem::Group(group));
+    }
+
+    /// An element that holds two floats and nothing else begins on the
+    /// earliest page one of them is drawn on, even when that is the float
+    /// written second.
+    #[test]
+    fn an_element_holding_floats_begins_where_the_earliest_is_drawn() {
+        let [wrapper, first, second] = [1, 2, 3].map(Location::new);
+        let places = FloatPlaces {
+            all: FxHashSet::from_iter([first, second]),
+            decorative: FxHashSet::default(),
+        };
+        // Page 1: the element and both places are written here; the second
+        // float's body is drawn here too. Page 2: the first float's body.
+        let mut one = Frame::soft(Size::zero());
+        start(&mut one, wrapper);
+        start(&mut one, first);
+        end(&mut one, first);
+        start(&mut one, second);
+        end(&mut one, second);
+        end(&mut one, wrapper);
+        body(&mut one, second);
+        let mut two = Frame::soft(Size::zero());
+        body(&mut two, first);
+
+        let pages = places.wrapper_pages(&[&one, &two]);
+        let page = |n| NonZeroUsize::new(n).unwrap();
+        assert_eq!(pages.get(&wrapper), Some(&page(1)));
+        // A place holds no float of its own: the introspector's page stands.
+        assert_eq!(pages.len(), 1, "{pages:?}");
+    }
 
     /// `Floats::candidates` looks a float up by one word of the text it
     /// searches for: wherever that text occurs as words, each of its words

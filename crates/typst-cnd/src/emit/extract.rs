@@ -9,8 +9,8 @@ use typst_library::foundations::{
     StyledElem, Value,
 };
 use typst_library::introspection::{Location, Tag, TagElem};
-use typst_library::layout::HElem;
-use typst_library::math::{AttachElem, EquationElem, FracElem, RootElem};
+use typst_library::layout::{HElem, Spacing};
+use typst_library::math::EquationElem;
 use typst_library::model::{
     ArtifactElem, CitationForm, CiteElem, Destination, EmphElem, EnumElem, FigureElem,
     FootnoteElem, HeadingElem, LinkElem, LinkMarker, LinkTarget, ListElem, PdfMarkerTag,
@@ -23,6 +23,7 @@ use typst_library::text::{
 use typst_library::visualize::ImageElem;
 use typst_syntax::{FileId, Span};
 
+use crate::emit::linear::math_linear;
 use crate::emit::shown_quotes;
 use crate::rich_text::{
     CODE, EMPH, HIGHLIGHT, MATH, Mark, RawSource, STRIKE, STRONG, SUB, SUP, UNDERLINE,
@@ -37,8 +38,7 @@ use crate::rich_text::{
 /// once from the synthesized `RawLine`, once from the `TextElem` inside
 /// `RawLine.body`).
 ///
-/// With no source at hand, an inline equation contributes its linear form
-/// ([`math_linear`]).
+/// An inline equation contributes its linear form ([`math_linear`]).
 pub fn extract_text(content: &Content) -> EcoString {
     extract_rich(content, &no_source).value.into()
 }
@@ -104,104 +104,32 @@ fn instance_source(
     foreign.is_continue().then_some(inner)
 }
 
-/// The text an inline equation contributes to a text and the `raw` of its
-/// `math` mark: its source when that source is this instance's
-/// ([`instance_source`]), its linear form ([`math_linear`]) with no `raw`
-/// otherwise. The formula never vanishes.
+/// The text an inline equation contributes to a text, its linear form
+/// ([`math_linear`]), and the `raw` of its `math` mark, its source
+/// ([`equation_source`]) when there is one. The formula never vanishes.
 fn equation_text(
     equation: &Content,
     body: &Content,
     lookup: Option<SourceLookup<'_>>,
 ) -> (String, Option<RawSource>) {
-    match lookup.and_then(|lookup| instance_source(equation, body, lookup)) {
-        Some(text) => (text.clone(), Some(RawSource::typst(text))),
-        None => (math_linear(body), None),
-    }
+    let raw = lookup
+        .and_then(|lookup| equation_source(equation, body, lookup))
+        .map(RawSource::typst);
+    (math_linear(body), raw)
 }
 
-/// A linear, readable form of an unrealized equation body, for an equation
-/// whose source is not this instance's: its text and symbols in order, an
-/// attachment as `base_b^t`, a fraction as `num/denom` and a root as
-/// `√x`, any part longer than one character in parentheses (`y^2`,
-/// `(a+b)/2`). It is not Typst source, so a mark over it carries no `raw`.
-pub fn math_linear(body: &Content) -> String {
-    let mut out = String::new();
-    linearize(body, &mut out);
-    out.trim().to_owned()
-}
-
-fn linearize(content: &Content, out: &mut String) {
-    let materialized = StyleChain::default();
-    if let Some(attach) = content.to_packed::<AttachElem>() {
-        let part = |field: Option<Content>| field.as_ref().map(linear_part);
-        let tl = part(attach.tl.get_cloned(materialized));
-        let bl = part(attach.bl.get_cloned(materialized));
-        let t = part(
-            attach
-                .t
-                .get_cloned(materialized)
-                .or(attach.tr.get_cloned(materialized)),
-        );
-        let b = part(
-            attach
-                .b
-                .get_cloned(materialized)
-                .or(attach.br.get_cloned(materialized)),
-        );
-        for (mark, part) in [('_', bl), ('^', tl)] {
-            if let Some(part) = part {
-                out.push(mark);
-                out.push_str(&part);
-            }
-        }
-        linearize(&attach.base, out);
-        for (mark, part) in [('_', b), ('^', t)] {
-            if let Some(part) = part {
-                out.push(mark);
-                out.push_str(&part);
-            }
-        }
-        return;
-    }
-    if let Some(frac) = content.to_packed::<FracElem>() {
-        out.push_str(&linear_part(&frac.num));
-        out.push('/');
-        out.push_str(&linear_part(&frac.denom));
-        return;
-    }
-    if let Some(root) = content.to_packed::<RootElem>() {
-        out.push('√');
-        out.push_str(&linear_part(&root.radicand));
-        return;
-    }
-    if let Some(textable) = content.with::<dyn PlainText>() {
-        let mut text = EcoString::new();
-        textable.plain_text(&mut text);
-        out.push_str(&text);
-        return;
-    }
-    for (_, value) in content.fields() {
-        linearize_value(value, out);
-    }
-}
-
-fn linearize_value(value: Value, out: &mut String) {
-    match value {
-        Value::Content(c) => linearize(&c, out),
-        Value::Array(arr) => {
-            for v in arr {
-                linearize_value(v, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// One operand of an attachment, fraction or root, in parentheses when it
-/// is longer than one character.
-fn linear_part(content: &Content) -> String {
-    let text = math_linear(content);
-    if text.chars().count() > 1 { format!("({text})") } else { text }
+/// The source of an inline equation: this instance's own
+/// ([`instance_source`]), or, for an equation built in code around a
+/// formula (`#math.equation(alt: "…", $x^2$)`), that formula's.
+fn equation_source(
+    equation: &Content,
+    body: &Content,
+    lookup: SourceLookup<'_>,
+) -> Option<String> {
+    instance_source(equation, body, lookup).or_else(|| {
+        let formula = body.to_packed::<EquationElem>()?;
+        instance_source(body, &formula.body, lookup)
+    })
 }
 
 /// Whether the text realized inside `content` was all excluded — every word
@@ -211,7 +139,7 @@ fn linear_part(content: &Content) -> String {
 /// Content that was empty to begin with is not "emptied": with no exclusion
 /// at all this is `false`, so a paragraph that never held text keeps
 /// whatever handling it had before exclusion existed. An inline equation
-/// counts as text: its source, read through `source`.
+/// counts as text: its linear form ([`math_linear`]).
 pub fn is_emptied_by_exclusion(content: &Content, source: SourceLookup<'_>) -> bool {
     let mut out = EcoString::new();
     let mut ctx = MarkerCtx { source: Some(source), ..MarkerCtx::default() };
@@ -409,9 +337,9 @@ pub(crate) fn link_dest(target: &LinkTarget) -> Option<LinkDest> {
 ///
 /// Marks come from the same tags: the elements [`mark_kind`] names open a
 /// mark at their `Tag::Start` and close it at their `Tag::End`. An inline
-/// equation's text is its Typst source, read through `source`, with the
-/// realized formula suppressed; its mark carries that source as `raw`
-/// (spec §4.1). Marks and spans come back canonical.
+/// equation's text is its linear form ([`math_linear`]), with the realized
+/// formula suppressed; its mark carries its Typst source, read through
+/// `source`, as `raw` (spec §4.1). Marks and spans come back canonical.
 pub fn extract_rich(content: &Content, source: SourceLookup<'_>) -> Extracted {
     let mut out = EcoString::new();
     let mut ctx = MarkerCtx { source: Some(source), ..MarkerCtx::default() };
@@ -759,6 +687,7 @@ fn finish(out: EcoString, ctx: MarkerCtx<'_>, trim: bool) -> Extracted {
         pos,
         suppressed,
         excluded_any,
+        spaced_any,
         ..
     } = ctx;
     for frame in open {
@@ -782,8 +711,9 @@ fn finish(out: EcoString, ctx: MarkerCtx<'_>, trim: bool) -> Extracted {
     let mut spans: Vec<&mut Option<(i64, i64)>> =
         done.iter_mut().map(|marker| &mut marker.span).collect();
     // An element left out at either end of the text leaves the space that
-    // separated it from the rest: trim it, re-basing marks and spans.
-    let (value, marks, len) = if excluded_any || trim {
+    // separated it from the rest, and so does spacing at either end: trim
+    // it (or trim when asked), re-basing marks and spans.
+    let (value, marks, len) = if excluded_any || spaced_any || trim {
         let wide: Vec<bool> =
             spans.iter().map(|span| span.is_some_and(|(s, e)| s < e)).collect();
         let (value, marks) = trim_rebase(&out, marks, &mut spans);
@@ -804,7 +734,7 @@ fn finish(out: EcoString, ctx: MarkerCtx<'_>, trim: bool) -> Extracted {
 
 #[derive(Default)]
 struct MarkerCtx<'a> {
-    /// Where an inline equation's source is read from.
+    /// Where an inline equation's source, its mark's `raw`, is read from.
     source: Option<SourceLookup<'a>>,
     /// Code-point position in `out` so far.
     pos: i64,
@@ -812,8 +742,8 @@ struct MarkerCtx<'a> {
     open_marks: Vec<MarkFrame>,
     /// Closed marks, in closing order.
     marks: Vec<Mark>,
-    /// Open inline equations whose source stands in for their realized
-    /// text, which is suppressed.
+    /// Open inline equations whose linear form stands in for their
+    /// realized text, which is suppressed.
     math: Vec<Location>,
     /// Open cite/footnote frames — those tags bracket their own rendered
     /// marker text — keyed by the marker element's own location.
@@ -848,9 +778,13 @@ struct MarkerCtx<'a> {
     authored: Option<Content>,
     /// Whether any text scope was excluded during this walk.
     excluded_any: bool,
-    /// An excluded scope just closed: the next text drops its leading
-    /// whitespace if `out` already ends with some (or is still empty), so
-    /// that `Before #pdf.artifact[x] after.` reads "Before after.".
+    /// Whether horizontal spacing wrote a space during this walk (see
+    /// [`push_spacing`]).
+    spaced_any: bool,
+    /// An excluded scope just closed, or spacing wrote a space: the next
+    /// text drops its leading whitespace if `out` already ends with some (or
+    /// is still empty), so that `Before #pdf.artifact[x] after.` reads
+    /// "Before after.".
     collapse_space: bool,
     /// How many smart quotes of each span this walk has met, to find the
     /// one the page shows for the next (see [`shown_quotes`]).
@@ -967,8 +901,8 @@ fn walk(content: &Content, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
         return;
     }
 
-    // Inside an excluded scope, or an inline equation whose source stands in
-    // for it: emit no text, but keep walking so that the tags nested in it
+    // Inside an excluded scope, or an inline equation whose linear form
+    // stands in for it: emit no text, but keep walking so that the tags nested in it
     // still balance.
     if !ctx.excluded.is_empty() || !ctx.math.is_empty() {
         if content.with::<dyn PlainText>().is_some()
@@ -1010,6 +944,11 @@ fn walk(content: &Content, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
         return;
     }
 
+    if let Some(spacing) = content.to_packed::<HElem>() {
+        push_spacing(&spacing.amount, out, ctx);
+        return;
+    }
+
     if let Some(textable) = content.with::<dyn PlainText>() {
         push_plain(content, textable, out, ctx);
         return;
@@ -1026,7 +965,7 @@ fn walk(content: &Content, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
 /// citation or footnote marker is open: the superscript Typst puts on a
 /// footnote number is presentation, not the author's (a link's body is the
 /// author's, and keeps its marks). An inline equation also writes its
-/// source here, and suppresses its realized text until it closes.
+/// linear form here, and suppresses its realized text until it closes.
 fn open_mark(inner: &Content, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
     let Some(kind) = mark_kind(inner) else { return };
     let Some(loc) = inner.location() else { return };
@@ -1119,8 +1058,38 @@ fn push_equation(
     raw
 }
 
+/// Write horizontal spacing (`h`) as one space: the words on either side
+/// are separate (`Name:#h(1fr)Value` reads "Name: Value"). Text right after
+/// it drops its leading whitespace, so `A #h(1cm) B` keeps one space, and
+/// one at an end of the text is trimmed. Zero or negative spacing (kerning,
+/// `L#h(-0.1em)A`) joins what it sits between, and writes nothing. A mixed
+/// value (`1em - 2pt`) counts as positive when any of its parts (ratio,
+/// absolute length, em) is: its sign depends on the font size and the
+/// container, which this walk does not know.
+fn push_spacing(amount: &Spacing, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
+    let positive = match amount {
+        Spacing::Fr(fr) => fr.get() > 0.0,
+        Spacing::Rel(rel) => {
+            rel.rel.get() > 0.0 || rel.abs.abs.to_raw() > 0.0 || rel.abs.em.get() > 0.0
+        }
+    };
+    if !positive {
+        return;
+    }
+    if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+        out.push(' ');
+        ctx.pos += 1;
+    }
+    ctx.spaced_any = true;
+    ctx.collapse_space = true;
+}
+
+/// The soft hyphen a `-?` shorthand writes.
+const SOFT_HYPHEN: char = '\u{ad}';
+
 /// Append an element's plain text, dropping its leading whitespace after an
-/// excluded scope (see [`MarkerCtx::collapse_space`]).
+/// excluded scope or spacing (see [`MarkerCtx::collapse_space`]). A soft
+/// hyphen (U+00AD) only marks where the word may break, and is dropped.
 ///
 /// A smart quote is written as the page shows it ([`shown_quotes`]), its
 /// straight fallback only when the layout showed nothing for it.
@@ -1134,6 +1103,11 @@ fn push_plain(
     match shown_quote(content, ctx) {
         Some(shown) => out.push_str(&shown),
         None => textable.plain_text(out),
+    }
+    if out[before..].contains(SOFT_HYPHEN) {
+        let added: String = out[before..].chars().filter(|c| *c != SOFT_HYPHEN).collect();
+        out.truncate(before);
+        out.push_str(&added);
     }
     if ctx.collapse_space && out.len() > before {
         if out[..before].chars().next_back().is_none_or(char::is_whitespace) {
