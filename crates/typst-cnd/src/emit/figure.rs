@@ -50,7 +50,7 @@ pub fn from_figure(
         )
     });
     let fig_number = convert::figure_number(engine, &figure, styles);
-    let (mut record, _) = convert::make_record(engine, introspector, content, &[])?;
+    let mut record = convert::make_record(engine, introspector, content)?;
 
     let mut node = FigureNode::new(Uuid::new_v4(), placeholder_location());
     node.numbering =
@@ -130,7 +130,7 @@ pub fn bare_image(
     styles: StyleChain,
 ) -> typst_library::diag::SourceResult<(ImageNode, NodeRecord)> {
     // An image carries no edges (spec §4: only texts hold them).
-    let (record, _) = convert::make_record(engine, introspector, content, &[])?;
+    let record = convert::make_record(engine, introspector, content)?;
     let id = Uuid::new_v4();
     let mut node = ImageNode::new(id, placeholder_location());
     node.alt = image.alt.get_cloned(styles).map(Into::into);

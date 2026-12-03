@@ -163,7 +163,7 @@ pub fn compile_example(name: &str) -> CndDocument {
 fn compile_example_in(name: &str) -> (CndDocument, ExampleWorld) {
     let path = example_path(name);
     let world = ExampleWorld::new(&path);
-    let warned = typst::compile::<CndDocument>(&world);
+    let warned = typst_cnd::compile(&world);
     for warning in &warned.warnings {
         eprintln!("warning: {warning:?}");
     }

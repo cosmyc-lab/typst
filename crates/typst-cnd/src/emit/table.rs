@@ -25,8 +25,7 @@ pub fn convert(
     if table.grid.is_none() {
         table.synthesize(engine, styles)?;
     }
-    let (record, _) =
-        convert::make_record(engine, introspector, &table.clone().pack(), &[])?;
+    let record = convert::make_record(engine, introspector, &table.clone().pack())?;
     let mut node = TableNode::new(Uuid::new_v4(), placeholder_location());
     if let Some(grid) = table.grid.as_ref() {
         node.cells = cells_from_grid(grid);

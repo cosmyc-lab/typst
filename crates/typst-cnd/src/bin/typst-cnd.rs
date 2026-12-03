@@ -4,10 +4,9 @@ use std::process::ExitCode;
 use clap::builder::ValueParser;
 use clap::{ArgAction, Parser, Subcommand};
 use ecow::eco_vec;
-use typst::compile;
 use typst::diag::{SourceResult, error};
 use typst::foundations::{Dict, IntoValue};
-use typst_cnd::{CndDocument, cnd_from_document, cnd_to_json, world};
+use typst_cnd::{cnd_from_document, cnd_to_json, world};
 use typst_syntax::Span;
 
 #[derive(Parser)]
@@ -80,7 +79,7 @@ fn compile_file(input: &Path, output: &Path, inputs: Dict) -> SourceResult<()> {
         eco_vec![error!(Span::detached(), "failed to initialize world: {err}")]
     })?;
 
-    let warned = compile::<CndDocument>(&world);
+    let warned = typst_cnd::compile(&world);
     for warning in &warned.warnings {
         eprintln!("warning: {warning:?}");
     }

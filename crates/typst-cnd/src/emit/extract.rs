@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::ops::{ControlFlow, Range};
 
 use ecow::EcoString;
-use typst_library::World;
 use typst_library::engine::Engine;
 use typst_library::foundations::{
     Content, Label, NativeElement, Packed, PlainText, SequenceElem, Style, StyleChain,
@@ -64,8 +63,7 @@ pub fn no_source(_: Span) -> Option<SpanSource> {
 /// a detached span or a file the world cannot give back.
 pub fn source_text(engine: &Engine, span: Span) -> Option<SpanSource> {
     let file = span.id()?;
-    let source = engine.world.source(file).ok()?;
-    let range = source.find(span)?.range();
+    let (source, range) = crate::emit::spans::find(engine.world, span)?;
     let text = source.text().get(range.clone())?.to_owned();
     Some(SpanSource { file, range, text })
 }
@@ -132,19 +130,24 @@ fn equation_source(
     })
 }
 
-/// Whether the text realized inside `content` was all excluded — every word
-/// of it sits inside an element emitted as its own node or inside a PDF
-/// artifact — leaving nothing of its own.
+/// The rich text of a paragraph's `content` ([`extract_rich`]), and whether
+/// the text realized inside it was all excluded — every word of it sits
+/// inside an element emitted as its own node or inside a PDF artifact —
+/// leaving nothing of its own, both from one walk.
 ///
 /// Content that was empty to begin with is not "emptied": with no exclusion
 /// at all this is `false`, so a paragraph that never held text keeps
 /// whatever handling it had before exclusion existed. An inline equation
 /// counts as text: its linear form ([`math_linear`]).
-pub fn is_emptied_by_exclusion(content: &Content, source: SourceLookup<'_>) -> bool {
+pub fn extract_paragraph(
+    content: &Content,
+    source: SourceLookup<'_>,
+) -> (Extracted, bool) {
     let mut out = EcoString::new();
     let mut ctx = MarkerCtx { source: Some(source), ..MarkerCtx::default() };
     walk(content, &mut out, &mut ctx);
-    ctx.excluded_any && out.trim().is_empty()
+    let emptied = ctx.excluded_any && out.trim().is_empty();
+    (finish(out, ctx, false), emptied)
 }
 
 /// The mark kind an element's realized text carries (spec §4.1), if any.

@@ -160,7 +160,7 @@ fn cnd_source_hash_covers_every_input_file_and_matches_the_library() {
         typst::foundations::Dict::default(),
     )
     .unwrap();
-    typst::compile::<typst_cnd::CndDocument>(&world).output.unwrap();
+    typst_cnd::compile(&world).output.unwrap();
     let read = world.input_files();
     assert_eq!(cli, typst_cnd::world::source_info(&world, read).hash);
 
@@ -208,7 +208,7 @@ fn cnd_source_hash_covers_sys_inputs_and_matches_the_library() {
         .map(|(k, v)| (k.into(), typst::foundations::IntoValue::into_value(v)))
         .collect();
     let mut world = typst_cnd::world::CndWorld::new_with_inputs(&main, inputs).unwrap();
-    typst::compile::<typst_cnd::CndDocument>(&world).output.unwrap();
+    typst_cnd::compile(&world).output.unwrap();
     let read = world.input_files();
     assert_eq!(forward, typst_cnd::world::source_info(&world, read).hash);
 }
@@ -245,7 +245,7 @@ fn cnd_format_matches_the_standalone_exporter_on_every_example() {
             false,
         )
         .unwrap();
-        let document = typst::compile::<typst_cnd::CndDocument>(&world)
+        let document = typst_cnd::compile(&world)
             .output
             .unwrap_or_else(|errors| panic!("{}: {errors:?}", path.display()));
         let read = world.input_files();

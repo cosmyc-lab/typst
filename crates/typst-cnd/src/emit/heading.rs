@@ -49,7 +49,7 @@ pub fn convert(
     let packed = heading.clone().pack();
     // The heading's own record; its text's edges are those read from its
     // realized paragraphs.
-    let (mut record, _) = convert::make_record(engine, introspector, &packed, &[])?;
+    let mut record = convert::make_record(engine, introspector, &packed)?;
     record.add_text(edges);
 
     let node = HeadingNode::new(

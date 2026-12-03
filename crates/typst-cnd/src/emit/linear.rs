@@ -436,7 +436,6 @@ mod tests {
     use typst_library::math::EquationElem;
 
     use super::math_linear;
-    use crate::CndDocument;
     use crate::world::CndWorld;
 
     /// The linear form of every equation in `source`, in document order.
@@ -446,7 +445,7 @@ mod tests {
         std::fs::write(&path, source).expect("write the source");
         let world =
             CndWorld::new_with_options(&path, Dict::default(), false).expect("a world");
-        let document = typst::compile::<CndDocument>(&world)
+        let document = crate::compile(&world)
             .output
             .unwrap_or_else(|errors| panic!("{source:?} does not compile: {errors:?}"));
         document

@@ -25,11 +25,15 @@ pub fn convert(
         .and_then(|location| realized.paragraph_body(location))
         .unwrap_or(&par.body)
         .clone();
-    let extracted = extract_rich(&body, &|span| source_text(engine, span));
+    // Read when the paragraph was kept as a node, in the same scope.
+    let extracted = par
+        .location()
+        .and_then(|location| realized.take_extracted(location))
+        .unwrap_or_else(|| extract_rich(&body, &|span| source_text(engine, span)));
     let id = uuid::Uuid::new_v4();
     let location = placeholder_location();
     let packed = par.clone().pack();
-    let (mut record, _) = convert::make_record(engine, introspector, &packed, &[])?;
+    let mut record = convert::make_record(engine, introspector, &packed)?;
     // A citation or footnote written in a term is the term's: the
     // description paragraph the term is realized in leaves it out.
     record.add_text(convert::extracted_record(&body, &extracted));

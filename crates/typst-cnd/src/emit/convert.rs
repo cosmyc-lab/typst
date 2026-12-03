@@ -1,6 +1,7 @@
 use std::ops::ControlFlow;
 
 use ecow::{EcoString, eco_vec};
+use typst_library::World;
 use typst_library::engine::Engine;
 use typst_library::foundations::{
     Content, Label, NativeElement, Packed, Selector, StyleChain,
@@ -14,7 +15,6 @@ use typst_library::model::{
 };
 use typst_library::text::RawElem;
 use typst_library::visualize::ImageElem;
-use typst_library::{World, WorldExt};
 use typst_syntax::{FileId, Span};
 use uuid::Uuid;
 
@@ -387,7 +387,7 @@ struct SourceRange {
 
 fn source_range(engine: &Engine, span: Span) -> Option<SourceRange> {
     let file = span.id()?;
-    let range = engine.world.range(span)?;
+    let range = crate::emit::spans::range(engine.world, span)?;
     Some(SourceRange { file, start: range.start, end: range.end })
 }
 
@@ -550,6 +550,7 @@ fn is_routed(ancestry: &Ancestry, location: Location) -> bool {
 }
 
 /// Build CND nodes from introspector queries (post-layout, stable locations).
+#[typst_macros::time(name = "cnd nodes")]
 pub fn convert_from_introspector(
     engine: &mut Engine,
     introspector: &dyn Introspector,
@@ -749,16 +750,26 @@ pub fn convert_from_introspector(
         // no node (a PDF artifact) has nothing of its own left.
         // An inline equation's text is its source, so a paragraph holding
         // only `$z$` is kept.
+        //
+        // The text is read once, where the page laid it out (its own scope,
+        // as when it is converted), and kept for the paragraph's node. The
+        // two tests below thus read the quotation marks as the page shows
+        // them, deliberately: they agree with the node's text.
         let source = |span| extract::source_text(engine, span);
         let body = realized.paragraph_body(loc).unwrap_or(&par.body);
-        if extract::is_emptied_by_exclusion(body, &source) {
+        let (extracted, emptied) = {
+            let _scoped = crate::emit::shown_quotes::within(&[loc]);
+            extract::extract_paragraph(body, &source)
+        };
+        if emptied {
             continue;
         }
         // A paragraph with no text at all — a `box` holding a shape, say —
         // says nothing.
-        if extract::extract_rich(body, &source).value.trim().is_empty() {
+        if extracted.value.trim().is_empty() {
             continue;
         }
+        realized.keep_extracted(loc, extracted);
         items.push((loc, elem));
     }
 
@@ -1254,30 +1265,21 @@ pub fn metadata_at(
     crate::metadata::metadata_at(engine, introspector, location)
 }
 
-/// Build a node's record and the edges of its content. `markers` carries
-/// the text-span markers from the flat-text walk of the node's body
-/// (paragraph/heading); it is empty for non-flat nodes, whose marker
-/// *locations* are still captured (so their footnote/cite edges resolve)
-/// but whose `text_span`s stay `None` (ADR 0013).
-///
-/// The edges come back apart, in a `TextRecord` for the `Text` slot: the
-/// caller decides which text holds them (its own, or for a container the
-/// text of a paragraph inside it). The returned `NodeRecord` has no texts.
+/// Build a node's record: its location, label and the metadata in force
+/// there. The edges of its content are read with the text that holds them
+/// (see [`text_record`]); the record comes with no texts.
 pub fn make_record(
     engine: &mut Engine,
     introspector: &dyn Introspector,
     content: &Content,
-    markers: &[ExtractedMarker],
-) -> typst_library::diag::SourceResult<(NodeRecord, TextRecord)> {
+) -> typst_library::diag::SourceResult<NodeRecord> {
     let location = content.location();
     let label = content.label();
-    let text = text_record(content, markers);
     let state_metadata = match location {
         Some(loc) => metadata_at(engine, introspector, loc)?,
         None => serde_json::Map::new(),
     };
-    let record = NodeRecord { location, label, state_metadata, texts: Vec::new() };
-    Ok((record, text))
+    Ok(NodeRecord { location, label, state_metadata, texts: Vec::new() })
 }
 
 /// The edges of a text read from realized content, `extracted` by a walk:
@@ -1295,7 +1297,11 @@ pub fn extracted_record(content: &Content, extracted: &extract::Extracted) -> Te
 
 /// The edges of `content` in a `TextRecord` for the `Text` slot: every
 /// footnote, citation, reference and link it holds, with the spans
-/// `markers` gives them (see [`make_record`]).
+/// `markers` gives them. `markers` carries the text-span markers of the
+/// flat-text walk of the content (paragraph/heading); it is empty for
+/// non-flat nodes, whose marker *locations* are still captured (so their
+/// footnote/cite edges resolve) but whose `text_span`s stay `None`
+/// (ADR 0013).
 pub fn text_record(content: &Content, markers: &[ExtractedMarker]) -> TextRecord {
     let mut ref_targets = collect_ref_targets(content);
     ref_targets.dedup_by_key(|label| label.resolve());
@@ -1374,7 +1380,7 @@ fn math_cite_marker(cite: &Packed<CiteElem>) -> CiteMarker {
 /// Collect citation markers (location + form/supplement) occurring in
 /// `content`, in reading order — universally, from a full element traverse,
 /// so cites inside any node (including list items and table cells) produce
-/// an edge. Text spans are layered on separately in `make_record`.
+/// an edge. Text spans are layered on separately in `text_record`.
 fn collect_cite_markers(content: &Content) -> Vec<CiteMarker> {
     let mut markers = Vec::new();
     let _ = content.traverse(&mut |element| {
@@ -1552,7 +1558,7 @@ pub fn figure_counter_label(
 /// element, kept as its `raw` when the model cannot express it.
 pub fn source_text(engine: &Engine, span: Span) -> Option<String> {
     let id = span.id()?;
-    let range = engine.world.range(span)?;
+    let range = crate::emit::spans::range(engine.world, span)?;
     let source = engine.world.source(id).ok()?;
     let text = source.text();
     let start = range.start.min(text.len());

@@ -62,7 +62,6 @@ use std::ops::ControlFlow;
 
 use ecow::EcoString;
 use rustc_hash::{FxHashMap, FxHashSet};
-use typst_library::WorldExt;
 use typst_library::engine::Engine;
 use typst_library::foundations::{
     Content, NativeElement, SequenceElem, Smart, StyleChain,
@@ -269,6 +268,7 @@ pub struct Ancestry {
 
 impl Ancestry {
     /// Reconstruct ancestry from a laid-out document's frames.
+    #[typst_macros::time(name = "cnd ancestry")]
     pub fn from_document(paged: &typst_layout::PagedDocument, engine: &Engine) -> Self {
         let mut ancestry = Self::default();
         let mut found = Vec::new();
@@ -2118,7 +2118,7 @@ struct SourceRange {
 
 fn source_range(engine: &Engine, span: Span) -> Option<SourceRange> {
     let file = span.id()?;
-    let range = engine.world.range(span)?;
+    let range = crate::emit::spans::range(engine.world, span)?;
     Some(SourceRange { file, start: range.start, end: range.end })
 }
 
