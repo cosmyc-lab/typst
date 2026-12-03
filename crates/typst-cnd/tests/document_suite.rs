@@ -1521,6 +1521,8 @@ fn example_files_exist() {
         "admonition_stray_marker.typ",
         "admonition_containers.typ",
         "admonition_columns.typ",
+        "float_pages.typ",
+        "float_pages_earlier.typ",
     ] {
         assert!(example_path(name).is_file(), "missing example file: {name}");
     }
@@ -6002,4 +6004,98 @@ fn a_footnote_number_a_node_carries_takes_a_suffix() {
     let par = paragraph_text(&cnd, "A paragraph with a note");
     let edges: Vec<&str> = par.footnotes.iter().map(|edge| edge.label.as_str()).collect();
     assert_eq!(edges, ["1~2"]);
+}
+
+/// The page on which `needle` is drawn, read off the laid-out frames.
+fn drawn_page(doc: &typst_cnd::CndDocument, needle: &str) -> Option<i32> {
+    fn text_of(frame: &typst::layout::Frame, text: &mut String) {
+        for (_, item) in frame.items() {
+            match item {
+                typst::layout::FrameItem::Group(group) => text_of(&group.frame, text),
+                typst::layout::FrameItem::Text(item) => text.push_str(&item.text),
+                _ => {}
+            }
+        }
+    }
+    doc.paged()
+        .pages()
+        .iter()
+        .position(|page| {
+            let mut text = String::new();
+            text_of(&page.frame, &mut text);
+            text.contains(needle)
+        })
+        .map(|index| index as i32 + 1)
+}
+
+#[test]
+fn a_float_is_on_the_page_it_is_drawn_on() {
+    // A floating figure is drawn at the top or bottom of a page, which may
+    // be a later one than the page it is written on: the figure and all it
+    // holds begin where they are drawn. The flow around it keeps its pages.
+    let doc = compile_example("float_pages.typ");
+    let cnd = cnd_for_example("float_pages.typ");
+    for (label, caption, page) in [
+        ("fig-top", "Top float caption.", 2),
+        ("fig-bottom", "Bottom float caption.", 4),
+        ("fig-stays", "Staying float caption.", 5),
+        ("fig-wide", "Wide float caption.", 7),
+    ] {
+        assert_eq!(drawn_page(&doc, caption), Some(page), "{label} drawn on page {page}");
+        let figure = find_by_label(&cnd.nodes, label).expect(label);
+        let pages: Vec<(&str, i32)> = all_nodes(std::slice::from_ref(figure))
+            .into_iter()
+            .map(|node| (node_type(node), node.base().location.page))
+            .collect();
+        assert!(pages.len() > 1, "{label} holds its body: {pages:?}");
+        assert!(
+            pages.iter().all(|(_, p)| *p == page),
+            "{label} and all it holds begin on page {page}: {pages:?}"
+        );
+    }
+    for (flow, page) in [
+        ("Flow before the top float.", 1),
+        ("Flow after the top float.", 1),
+        ("Flow before the bottom float.", 3),
+        ("Flow after the bottom float.", 3),
+        ("Flow before the staying float.", 5),
+        ("Flow after the staying float.", 5),
+        ("Flow before the wide float.", 6),
+        ("Flow after the wide float.", 6),
+    ] {
+        let node = find_paragraph(&cnd.nodes, flow).expect(flow);
+        assert_eq!(node.base().location.page, page, "{flow:?} keeps its page");
+    }
+}
+
+#[test]
+fn a_float_drawn_before_its_place_is_on_the_page_it_is_drawn_on() {
+    // In two columns, a wide float written as the column fills: its tags
+    // fall at the top of the next page, its body at the bottom of the page
+    // before. The figure and all it holds begin where they are drawn.
+    let doc = compile_example("float_pages_earlier.typ");
+    let cnd = cnd_for_example("float_pages_earlier.typ");
+    for (label, text, page) in [
+        ("fig-note", "A floating note paragraph.", 1),
+        ("fig-early", "Wide figure text body.", 1),
+    ] {
+        assert_eq!(drawn_page(&doc, text), Some(page), "{label} drawn on page {page}");
+        let figure = find_by_label(&cnd.nodes, label).expect(label);
+        let pages: Vec<(&str, i32)> = all_nodes(std::slice::from_ref(figure))
+            .into_iter()
+            .map(|node| (node_type(node), node.base().location.page))
+            .collect();
+        assert!(pages.len() > 1, "{label} holds its body: {pages:?}");
+        assert!(
+            pages.iter().all(|(_, p)| *p == page),
+            "{label} and all it holds begin on page {page}: {pages:?}"
+        );
+    }
+    // The flow after the float keeps its own page.
+    assert_eq!(drawn_page(&doc, "Closing"), Some(2));
+    let closing = cnd
+        .nodes
+        .iter()
+        .find(|node| matches!(node, CndNode::Heading(h) if h.text.value == "Closing"));
+    assert_eq!(closing.map(|node| node.base().location.page), Some(2));
 }
