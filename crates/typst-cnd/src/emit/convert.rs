@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::emit::ancestry::{Ancestry, SlotKey, SlotKind};
 use crate::emit::extract::{ExtractedMarker, LinkDest, MarkerKind};
+use crate::emit::realized::Realized;
 use crate::emit::{
     admonition, code, extract, figure, heading, list, math, paragraph, quote,
     reading_order, table,
@@ -37,8 +38,8 @@ use crate::model::{
 #[derive(Debug, Clone)]
 pub struct CiteMarker {
     pub key: Label,
-    /// The marker's own location; `None` for a citation met as authored (a
-    /// label text, see `extract::label_text`), which has none.
+    /// The marker's own location; `None` for a citation written in an
+    /// inline equation, which has none (see `extract::math_edges`).
     pub loc: Option<Location>,
     pub form: Option<String>,
     pub supplement: Option<String>,
@@ -508,6 +509,21 @@ fn is_attribution(quote: &QuoteSource, par: &Content) -> bool {
     !in_body && in_attribution
 }
 
+/// The innermost block quote whose body the element at `location` is laid
+/// out in, through any container in between (a table or a list in the
+/// quote).
+fn enclosing_quote(ancestry: &Ancestry, location: Location) -> Option<Location> {
+    let mut slot = ancestry.slot_of(location)?;
+    // Slots are finitely nested; the bound only guards a cycle.
+    for _ in 0..64 {
+        match slot {
+            SlotKey::QuoteBody(quote) => return Some(quote),
+            other => slot = ancestry.slot_of(other.location())?,
+        }
+    }
+    None
+}
+
 fn should_skip_paragraph<'a>(
     engine: &Engine,
     content: &Content,
@@ -544,6 +560,7 @@ pub fn convert_from_introspector(
 ) -> typst_library::diag::SourceResult<()> {
     let skip_ranges = build_skip_ranges(engine, introspector);
     let quote_sources = quote_sources(introspector);
+    let mut realized = Realized::new(introspector, ancestry, doc_lang.clone());
     let doc_selector = doc_selector();
     let mut items: Vec<(Location, Content)> = Vec::new();
 
@@ -684,12 +701,33 @@ pub fn convert_from_introspector(
     for elem in introspector.query(&ParElem::ELEM.select()) {
         let Some(par) = elem.to_packed::<ParElem>() else { continue };
         let Some(loc) = elem.location() else { continue };
+        // A block quote's attribution is a text of the quote's own, read
+        // from this paragraph, wherever it is laid out in the quote's body:
+        // a show rule that boxes the quote makes it a covered paragraph.
+        // When its slots lead to no quote (a show rule lays the quote out in
+        // a grid), the quotes whose tags it is laid out between are asked,
+        // innermost first; never a quote it is not laid out in.
+        let quote = enclosing_quote(ancestry, loc)
+            .into_iter()
+            .chain(ancestry.quotes_around(loc).iter().copied())
+            .find(|quote| {
+                quote_sources
+                    .get(quote)
+                    .is_some_and(|source| is_attribution(source, &elem))
+            });
+        if let Some(quote) = quote {
+            attributions.push((quote, elem.clone()));
+            continue;
+        }
         // The body of an inline `box`, realized into a paragraph of its own.
         // The paragraph containing the box renders that text itself, so this
         // one is a duplicate — but it is the only copy that carries the
         // box's footnote and citation tags, which are absorbed below.
         if let Some(parent) = ancestry.covering_par(loc) {
-            absorbed.push((parent, elem.clone()));
+            // Spliced into it, the box's text and edges are its own.
+            if !realized.is_spliced(loc) {
+                absorbed.push((parent, elem.clone()));
+            }
             continue;
         }
         // A list item's marker, a footnote's number, a heading's body…
@@ -703,14 +741,6 @@ pub fn convert_from_introspector(
             if should_skip_paragraph(engine, &elem, skip_ranges.headings.iter()) {
                 continue;
             }
-            // A block quote's attribution is a text of the quote's own.
-            if let Some(SlotKey::QuoteBody(quote)) = ancestry.slot_of(loc)
-                && let Some(source) = quote_sources.get(&quote)
-                && is_attribution(source, &elem)
-            {
-                attributions.push((quote, elem.clone()));
-                continue;
-            }
         } else if should_skip_paragraph(engine, &elem, skip_ranges.all()) {
             continue;
         }
@@ -720,12 +750,13 @@ pub fn convert_from_introspector(
         // An inline equation's text is its source, so a paragraph holding
         // only `$z$` is kept.
         let source = |span| extract::source_text(engine, span);
-        if extract::is_emptied_by_exclusion(&par.body, &source) {
+        let body = realized.paragraph_body(loc).unwrap_or(&par.body);
+        if extract::is_emptied_by_exclusion(body, &source) {
             continue;
         }
         // A paragraph with no text at all — a `box` holding a shape, say —
         // says nothing.
-        if extract::extract_rich(&par.body, &source).value.trim().is_empty() {
+        if extract::extract_rich(body, &source).value.trim().is_empty() {
             continue;
         }
         items.push((loc, elem));
@@ -757,37 +788,24 @@ pub fn convert_from_introspector(
         &anchors,
     );
 
+    realized.set_attributions(&attributions);
+
     let mut nodes = Vec::with_capacity(items.len());
     for (location, content) in items {
         let site = Site {
             anchor: anchors.get(&location).copied(),
             drawing: content.is::<FigureElem>() && ancestry.is_drawing(location),
             // A text's language is written only where it differs from the
-            // document's, which every text inherits (spec §4.1). An
-            // admonition's text is its title, laid out in its own scope.
-            lang: if admonition::marker(&content).is_some() {
-                ancestry.label_lang_of(location)
-            } else {
-                ancestry.lang_of(location)
-            }
-            .filter(|lang| *lang != doc_lang),
-            term_scopes: ancestry
-                .item_slots(location)
-                .iter()
-                .filter(|slot| slot.kind() == SlotKind::TermDescription)
-                .map(|slot| ancestry.label_scope(slot.location()))
-                .collect(),
-            attribution_scope: attributions
-                .iter()
-                .find(|(quote, _)| *quote == location)
-                .and_then(|(_, par)| par.location()),
+            // document's, which every text inherits (spec §4.1). A label
+            // text reads its own (see `Realized::label`).
+            lang: ancestry.lang_of(location).filter(|lang| *lang != doc_lang),
         };
         // The texts it extracts are read where the page laid them out: its
-        // own, or a label text's (a caption, a title) scope.
-        let scopes: Vec<Location> =
-            ancestry.label_scope(location).into_iter().chain([location]).collect();
-        let _scoped = crate::emit::shown_quotes::within(&scopes);
-        if let Some(node) = dispatch(engine, introspector, &content, site, styles, ctx)? {
+        // own scope. A label text names the paragraphs it is read from.
+        let _scoped = crate::emit::shown_quotes::within(&[location]);
+        if let Some(node) =
+            dispatch(engine, introspector, &content, site, &realized, styles, ctx)?
+        {
             nodes.push((location, node));
         }
     }
@@ -803,91 +821,7 @@ pub fn convert_from_introspector(
     drop_empty_generated_titles(ctx, ancestry);
     forget_dropped_nodes(ctx);
     absorb_covered_paragraphs(ctx, &absorbed);
-    attach_attributions(ctx, &attributions);
-    apply_label_langs(ctx, ancestry, &attributions, &doc_lang);
     Ok(())
-}
-
-/// Give each caption, term and attribution its language where it differs
-/// from the document's, read from the glyphs laid out in its own scope (see
-/// `Ancestry::lang_of`): a caption's, a term's label, or the paragraph an
-/// attribution is laid out in. Their text is walked as authored, which
-/// carries no styles.
-fn apply_label_langs(
-    ctx: &mut ConvertContext,
-    ancestry: &Ancestry,
-    attributions: &[(Location, Content)],
-    doc_lang: &str,
-) {
-    let differs = |lang: Option<EcoString>| lang.filter(|lang| lang != doc_lang);
-    let mut langs: Vec<(Uuid, TextSlot, EcoString)> = Vec::new();
-    let mut located: Vec<(Location, Uuid)> =
-        ctx.location_to_id.iter().map(|(loc, id)| (*loc, *id)).collect();
-    located.sort_unstable_by_key(|(_, id)| *id);
-    for (location, id) in located {
-        if let Some(lang) = differs(ancestry.label_lang_of(location)) {
-            langs.push((id, TextSlot::Caption, lang));
-        }
-        for (index, slot) in ancestry.item_slots(location).iter().enumerate() {
-            if slot.kind() == SlotKind::TermDescription
-                && let Some(lang) = differs(ancestry.label_lang_of(slot.location()))
-            {
-                langs.push((id, TextSlot::Term(index), lang));
-            }
-        }
-    }
-    for (quote, par) in attributions {
-        let Some(id) = ctx.location_to_id.get(quote).copied() else { continue };
-        if let Some(lang) = differs(par.location().and_then(|loc| ancestry.lang_of(loc)))
-        {
-            langs.push((id, TextSlot::Attribution, lang));
-        }
-    }
-    ctx.edit_texts(langs, |text, lang| text.lang = Some(lang.into()));
-}
-
-/// Give each block quote's attribution the citations and footnotes of the
-/// paragraph it is laid out in: that paragraph is the only one realized
-/// with their tags. The value differs from the paragraph's (the em dash
-/// before it), so the edges carry no span. A label attribution is realized
-/// as a citation of that label, which this carries.
-fn attach_attributions(ctx: &mut ConvertContext, attributions: &[(Location, Content)]) {
-    for (quote, par) in attributions {
-        let Some(id) = ctx.location_to_id.get(quote).copied() else { continue };
-        let Some(record) = ctx.records.get_mut(&id) else { continue };
-        let mut text = realized_edges(par);
-        text.slot = TextSlot::Attribution;
-        // References and links come from the attribution's own text
-        // (`quote::convert`), with the spans this paragraph cannot give.
-        text.ref_targets.clear();
-        text.link_targets.clear();
-        record.add_text(text);
-    }
-}
-
-/// The edges of realized content, all without a span: its footnote and
-/// citation tags, and the references and links its text walk finds.
-fn realized_edges(content: &Content) -> TextRecord {
-    let mut text = TextRecord::new(TextSlot::Text);
-    text.footnote_locs = collect_footnote_locs(content)
-        .into_iter()
-        .map(|loc| (loc, None))
-        .collect();
-    text.cite_markers = collect_cite_markers(content);
-    let markers = extract::extract_rich(content, &extract::no_source).markers;
-    for marker in markers {
-        match marker.kind {
-            MarkerKind::Ref(label) if !text.ref_targets.contains(&label) => {
-                text.ref_targets.push(label);
-            }
-            MarkerKind::Link(dest) if !text.link_targets.contains(&dest) => {
-                text.link_targets.push(dest);
-            }
-            MarkerKind::MathCite(cite) => text.cite_markers.push(math_cite_marker(&cite)),
-            _ => {}
-        }
-    }
-    text
 }
 
 /// Drop each heading the outline or the bibliography prints (see
@@ -1122,7 +1056,9 @@ impl Assembler<'_> {
 }
 
 /// Move the footnote and citation edges of a paragraph that was skipped as
-/// part of an enclosing one onto that enclosing paragraph.
+/// part of an enclosing one onto that enclosing paragraph, when it could
+/// not be spliced into it (see `Realized`): a box whose body realizes to
+/// several paragraphs, or whose paragraph carries no span of its own.
 ///
 /// The enclosing paragraph's own content holds the box body *unrealized*, so
 /// a footnote or citation written inside the box is a bare element there —
@@ -1169,11 +1105,6 @@ struct Site {
     /// The language of the element's text, when it differs from the
     /// document's (see `Ancestry::lang_of`).
     lang: Option<EcoString>,
-    /// For a term list, the scope of each term's label (see
-    /// `Ancestry::label_scope`), which holds that text alone.
-    term_scopes: Vec<Option<Location>>,
-    /// For a block quote, the paragraph its attribution is laid out in.
-    attribution_scope: Option<Location>,
 }
 
 /// Convert one element into its node, registering the records.
@@ -1182,27 +1113,23 @@ fn dispatch(
     introspector: &dyn Introspector,
     content: &Content,
     site: Site,
+    realized: &Realized,
     styles: StyleChain,
     ctx: &mut ConvertContext,
 ) -> typst_library::diag::SourceResult<Option<CndNode>> {
     let node = if let Some(heading) = content.to_packed::<HeadingElem>() {
         let (node, record) =
-            heading::convert(engine, introspector, heading, styles, site.lang)?;
+            heading::convert(engine, introspector, heading, realized, styles)?;
         ctx.register(node.base.id, record);
         CndNode::Heading(node)
     } else if let Some(par) = content.to_packed::<ParElem>() {
-        let (node, record) = paragraph::convert(engine, introspector, par, site.lang)?;
+        let (node, record) =
+            paragraph::convert(engine, introspector, par, realized, site.lang)?;
         ctx.register(node.base.id, record);
         CndNode::Paragraph(node)
     } else if let Some(quote) = content.to_packed::<QuoteElem>() {
-        let (node, records) = quote::convert(
-            engine,
-            introspector,
-            quote,
-            styles,
-            site.lang,
-            site.attribution_scope,
-        )?;
+        let (node, records) =
+            quote::convert(engine, introspector, quote, realized, site.lang)?;
         ctx.register_records(records);
         CndNode::Quote(node)
     } else if let Some(list) = content.to_packed::<ListElem>() {
@@ -1214,8 +1141,7 @@ fn dispatch(
         ctx.register(node.base.id, record);
         CndNode::List(node)
     } else if let Some(terms) = content.to_packed::<TermsElem>() {
-        let (node, record) =
-            list::from_terms(engine, introspector, terms, &site.term_scopes)?;
+        let (node, record) = list::from_terms(engine, introspector, terms, realized)?;
         ctx.register(node.base.id, record);
         CndNode::Terms(node)
     } else if let Some(raw) = content.to_packed::<RawElem>() {
@@ -1238,6 +1164,7 @@ fn dispatch(
             content,
             figure,
             site.drawing,
+            realized,
             styles,
         )?;
         ctx.register(node.base.id, record);
@@ -1248,7 +1175,7 @@ fn dispatch(
         CndNode::Table(node)
     } else if admonition::marker(content) == Some(admonition::Marker::Start) {
         let (node, record) =
-            admonition::convert(engine, introspector, content, site.lang)?;
+            admonition::convert(engine, introspector, content, realized)?;
         ctx.register(node.base.id, record);
         CndNode::Admonition(node)
     } else if let Some(grid) = content.to_packed::<GridElem>() {
@@ -1344,6 +1271,32 @@ pub fn make_record(
 ) -> typst_library::diag::SourceResult<(NodeRecord, TextRecord)> {
     let location = content.location();
     let label = content.label();
+    let text = text_record(content, markers);
+    let state_metadata = match location {
+        Some(loc) => metadata_at(engine, introspector, loc)?,
+        None => serde_json::Map::new(),
+    };
+    let record = NodeRecord { location, label, state_metadata, texts: Vec::new() };
+    Ok((record, text))
+}
+
+/// The edges of a text read from realized content, `extracted` by a walk:
+/// those of [`text_record`], less the citations and footnotes written in a
+/// term the content opens with (see `Extracted::suppressed`).
+pub fn extracted_record(content: &Content, extracted: &extract::Extracted) -> TextRecord {
+    let mut edges = text_record(content, &extracted.markers);
+    let suppressed = &extracted.suppressed;
+    edges.footnote_locs.retain(|(loc, _)| !suppressed.contains(loc));
+    edges
+        .cite_markers
+        .retain(|cite| cite.loc.is_none_or(|loc| !suppressed.contains(&loc)));
+    edges
+}
+
+/// The edges of `content` in a `TextRecord` for the `Text` slot: every
+/// footnote, citation, reference and link it holds, with the spans
+/// `markers` gives them (see [`make_record`]).
+pub fn text_record(content: &Content, markers: &[ExtractedMarker]) -> TextRecord {
     let mut ref_targets = collect_ref_targets(content);
     ref_targets.dedup_by_key(|label| label.resolve());
 
@@ -1395,13 +1348,7 @@ pub fn make_record(
         }
     }
 
-    let state_metadata = match location {
-        Some(loc) => metadata_at(engine, introspector, loc)?,
-        None => serde_json::Map::new(),
-    };
-
-    let record = NodeRecord { location, label, state_metadata, texts: Vec::new() };
-    let text = TextRecord {
+    TextRecord {
         slot: TextSlot::Text,
         ref_targets,
         footnote_locs,
@@ -1409,8 +1356,7 @@ pub fn make_record(
         ref_markers,
         link_targets,
         link_markers,
-    };
-    Ok((record, text))
+    }
 }
 
 /// The marker of a citation written in an inline equation: no location, no

@@ -29,8 +29,8 @@ type LinkEdge = (Uuid, TextSlot, String, Option<(i64, i64)>);
 /// the SDK (`Cnd.incoming`), never materialized here.
 ///
 /// An edge sits only on the text its marker was written in: a marker
-/// realized in the text gives its span (ADR 0013), and a label text (a
-/// caption, a term) or an attribution, walked as authored, gives a
+/// realized in the text gives its span (ADR 0013), and one met unrealized
+/// (in an inline equation, or in a box the text cannot splice in) gives a
 /// span-less edge. Nothing is guessed from the section a reference sits
 /// in, and an edge lands only on the node that carries the label it names.
 pub fn resolve_refs(ctx: &mut ConvertContext, introspector: &dyn Introspector) {
