@@ -1587,12 +1587,13 @@ mod tests {
         .pack();
         assert_eq!(math_linear(&frac), "(a+b)/2");
 
+        // A root is a call, as in Typst's math syntax.
         let root = RootElem::new(math_text("x")).pack();
-        assert_eq!(math_linear(&root), "√x");
+        assert_eq!(math_linear(&root), "sqrt(x)");
         let root =
             RootElem::new(seq(vec![math_text("x"), math_text("+"), math_text("1")]))
                 .pack();
-        assert_eq!(math_linear(&root), "√(x+1)");
+        assert_eq!(math_linear(&root), "sqrt(x+1)");
     }
 
     #[test]
