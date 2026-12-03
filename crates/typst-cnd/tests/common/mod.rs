@@ -606,3 +606,245 @@ pub fn paragraph_values(nodes: &[CndNode]) -> Vec<&str> {
         })
         .collect()
 }
+
+/// The value of an optional text, for compact assertions.
+pub fn value(text: &Option<RichText>) -> Option<&str> {
+    text.as_ref().map(|text| text.value.as_str())
+}
+
+/// The first paragraph whose text contains `needle`, anywhere in the tree.
+pub fn find_paragraph<'a>(nodes: &'a [CndNode], needle: &str) -> Option<&'a CndNode> {
+    all_nodes(nodes).into_iter().find(
+        |node| matches!(node, CndNode::Paragraph(p) if p.text.value.contains(needle)),
+    )
+}
+
+/// The emitted list whose first item's text starts with `prefix`.
+pub fn list_starting_with<'a>(
+    lists: &[&'a typst_cnd::ListNode],
+    prefix: &str,
+) -> &'a typst_cnd::ListNode {
+    lists
+        .iter()
+        .copied()
+        .find(|list| {
+            list.items
+                .first()
+                .is_some_and(|item| item_text(item).starts_with(prefix))
+        })
+        .unwrap_or_else(|| panic!("no list starting with {prefix:?}"))
+}
+
+/// How many times each word occurs in the serialized CND.
+pub fn word_counts(cnd: &typst_cnd::Cnd) -> std::collections::HashMap<String, usize> {
+    let json = cnd_to_json(cnd).expect("serialize");
+    let mut counts = std::collections::HashMap::new();
+    for word in json.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        *counts.entry(word.to_string()).or_default() += 1;
+    }
+    counts
+}
+
+/// The text of every list item, nested ones included.
+pub fn all_list_item_texts(cnd: &typst_cnd::Cnd) -> Vec<String> {
+    find_lists(&cnd.nodes)
+        .into_iter()
+        .flat_map(|list| list.items.iter())
+        .map(|item| item_text(item).to_string())
+        .collect()
+}
+
+/// Every example's CND, compiled once for the structural tests below.
+pub fn example_cnds() -> &'static [(String, typst_cnd::Cnd)] {
+    static CNDS: std::sync::OnceLock<Vec<(String, typst_cnd::Cnd)>> =
+        std::sync::OnceLock::new();
+    CNDS.get_or_init(|| {
+        let dir = examples_dir();
+        let mut out: Vec<(String, typst_cnd::Cnd)> = all_example_files()
+            .into_iter()
+            .map(|path| {
+                let name = path.strip_prefix(&dir).unwrap_or(&path).to_string_lossy();
+                let name = name.replace('\\', "/");
+                let cnd = cnd_for_example(&name);
+                (name, cnd)
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    })
+}
+
+// Container slots (CND 0.5 §6): a list item's or a term's body is the
+// realized blocks laid out in it, each a node of its own.
+
+/// Every term list of the document, every slot entered.
+pub fn find_terms(nodes: &[CndNode]) -> Vec<&typst_cnd::TermsNode> {
+    all_nodes(nodes)
+        .into_iter()
+        .filter_map(|node| match node {
+            CndNode::Terms(terms) => Some(terms),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The paragraph that is the `index`-th child of `nodes`.
+pub fn paragraph_at(nodes: &[CndNode], index: usize) -> &typst_cnd::ParagraphNode {
+    match &nodes[index] {
+        CndNode::Paragraph(paragraph) => paragraph,
+        other => panic!("child {index} is a {}, not a paragraph", node_type(other)),
+    }
+}
+
+/// The first heading of the tree, in reading order, whose text is `text`.
+pub fn find_heading<'a>(nodes: &'a [CndNode], text: &str) -> &'a typst_cnd::HeadingNode {
+    all_nodes(nodes)
+        .into_iter()
+        .find_map(|node| match node {
+            CndNode::Heading(heading) if heading.text.value == text => Some(heading),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no heading {text:?}"))
+}
+
+/// How many times `needle` occurs over every text of the CND: the body,
+/// every slot entered, and the footnote pool.
+pub fn occurrences(cnd: &typst_cnd::Cnd, needle: &str) -> usize {
+    all_nodes_full(cnd)
+        .into_iter()
+        .flat_map(|node| node.texts())
+        .map(|text| text.value.matches(needle).count())
+        .sum()
+}
+
+pub fn numbered(prefix: &str, count: usize) -> Vec<String> {
+    (1..=count).map(|i| format!("{prefix} {i}.")).collect()
+}
+
+/// The block quotes of the body, in reading order.
+pub fn block_quotes(nodes: &[CndNode]) -> Vec<&typst_cnd::QuoteNode> {
+    all_nodes(nodes)
+        .into_iter()
+        .filter_map(|node| match node {
+            CndNode::Quote(quote) => Some(quote),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The pool entry whose content mentions `needle`.
+pub fn footnote_with<'a>(
+    cnd: &'a typst_cnd::Cnd,
+    needle: &str,
+) -> &'a typst_cnd::Footnote {
+    cnd.footnotes
+        .iter()
+        .find(|note| footnote_text(note).contains(needle))
+        .unwrap_or_else(|| panic!("no footnote holds {needle:?}"))
+}
+
+/// The text of the first paragraph whose value contains `needle`.
+pub fn paragraph_text<'a>(cnd: &'a typst_cnd::Cnd, needle: &str) -> &'a RichText {
+    match find_paragraph(&cnd.nodes, needle) {
+        Some(CndNode::Paragraph(p)) => &p.text,
+        _ => panic!("no paragraph containing {needle:?}"),
+    }
+}
+
+/// The text each mark of `kind` in `text` covers.
+pub fn mark_slices(text: &RichText, kind: &str) -> Vec<String> {
+    text.marks
+        .iter()
+        .filter(|m| m.kind == kind)
+        .map(|m| codepoint_slice(&text.value, &[m.start, m.end]))
+        .collect()
+}
+
+/// The figure with `label`, wherever it sits.
+pub fn figure_by_label<'a>(
+    cnd: &'a typst_cnd::Cnd,
+    label: &str,
+) -> &'a typst_cnd::FigureNode {
+    all_nodes(&cnd.nodes)
+        .into_iter()
+        .find_map(|node| match node {
+            CndNode::Figure(figure) if figure.base.label.as_deref() == Some(label) => {
+                Some(figure)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no figure labelled {label}"))
+}
+
+/// Every `(label, span)` of a text's `refs`.
+pub fn ref_pairs(text: &RichText) -> Vec<(&str, Option<Vec<i64>>)> {
+    text.refs
+        .iter()
+        .map(|r| (r.label.as_str(), r.text_span.clone()))
+        .collect()
+}
+
+/// Every `(label, span)` of a text's `cites`.
+pub fn cite_pairs(text: &RichText) -> Vec<(&str, Option<Vec<i64>>)> {
+    text.cites
+        .iter()
+        .map(|c| (c.label.as_str(), c.text_span.clone()))
+        .collect()
+}
+
+/// Every admonition of the tree, in reading order, every slot entered.
+pub fn admonitions(nodes: &[CndNode]) -> Vec<&typst_cnd::AdmonitionNode> {
+    all_nodes(nodes)
+        .into_iter()
+        .filter_map(|node| match node {
+            CndNode::Admonition(admonition) => Some(admonition),
+            _ => None,
+        })
+        .collect()
+}
+
+// Label texts read from their realized paragraph (examples/
+// label_texts_realized.typ): what the page shows, numbering and supplement
+// aside.
+
+/// Every `(label, span)` of a text's `footnotes`.
+pub fn footnote_pairs(text: &RichText) -> Vec<(&str, Option<Vec<i64>>)> {
+    text.footnotes
+        .iter()
+        .map(|f| (f.label.as_str(), f.text_span.clone()))
+        .collect()
+}
+
+/// The text each span of `pairs` covers in `text`.
+pub fn span_slices(text: &RichText, pairs: &[(&str, Option<Vec<i64>>)]) -> Vec<String> {
+    pairs
+        .iter()
+        .map(|(_, span)| codepoint_slice(&text.value, span.as_deref().expect("a span")))
+        .collect()
+}
+
+/// The heading with `label`, wherever it sits.
+pub fn heading_by_label<'a>(
+    cnd: &'a typst_cnd::Cnd,
+    label: &str,
+) -> &'a typst_cnd::HeadingNode {
+    match find_by_label(&cnd.nodes, label) {
+        Some(CndNode::Heading(heading)) => heading,
+        _ => panic!("no heading <{label}>"),
+    }
+}
+
+/// The CND of a Typst source written for one test: it goes in a temporary
+/// directory of its own, so a test needs no example file.
+pub fn cnd_for_source(source: &str) -> Cnd {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("main.typ");
+    std::fs::write(&path, source).expect("write source");
+    let mut world = CndWorld::new(&path).expect("world");
+    let warned = typst_cnd::compile(&world);
+    let doc = warned
+        .output
+        .unwrap_or_else(|errors| panic!("compile failed: {errors:?}"));
+    let read = world.input_files();
+    cnd_from_document(&doc, source_info(&world, read), built_at_now())
+}

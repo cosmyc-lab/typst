@@ -124,3 +124,65 @@ fn enum_numbers<'a>(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use typst_library::foundations::{Content, NativeElement};
+    use typst_library::text::TextElem;
+
+    use super::*;
+
+    fn items(numbers: &[Option<u64>]) -> Vec<Packed<EnumItem>> {
+        numbers
+            .iter()
+            .map(|number| {
+                let mut item = EnumItem::new(TextElem::packed("x"));
+                if let Some(number) = number {
+                    item = item.with_number(Smart::Custom(*number));
+                }
+                let content: Content = item.pack();
+                content.into_packed::<EnumItem>().unwrap()
+            })
+            .collect()
+    }
+
+    fn numbers(numbers: &[Option<u64>], start: Smart<u64>, reversed: bool) -> Vec<u64> {
+        enum_numbers(items(numbers).iter(), start, reversed, StyleChain::default())
+    }
+
+    #[test]
+    fn an_enum_counts_from_one() {
+        assert_eq!(numbers(&[None, None, None], Smart::Auto, false), [1, 2, 3]);
+    }
+
+    #[test]
+    fn an_enum_counts_from_its_start() {
+        assert_eq!(numbers(&[None, None], Smart::Custom(5), false), [5, 6]);
+        assert_eq!(numbers(&[None, None], Smart::Custom(0), false), [0, 1]);
+    }
+
+    #[test]
+    fn an_explicit_number_restarts_the_count() {
+        assert_eq!(
+            numbers(&[None, Some(7), None, Some(2), None], Smart::Auto, false),
+            [1, 7, 8, 2, 3]
+        );
+    }
+
+    #[test]
+    fn a_reversed_enum_counts_down_from_its_length() {
+        assert_eq!(numbers(&[None, None, None], Smart::Auto, true), [3, 2, 1]);
+        assert_eq!(numbers(&[None, None], Smart::Custom(10), true), [10, 9]);
+        assert_eq!(numbers(&[None, Some(4), None], Smart::Auto, true), [3, 4, 3]);
+    }
+
+    #[test]
+    fn a_reversed_count_stops_at_zero() {
+        assert_eq!(numbers(&[None, None, None], Smart::Custom(1), true), [1, 0, 0]);
+    }
+
+    #[test]
+    fn an_empty_enum_has_no_numbers() {
+        assert!(numbers(&[], Smart::Auto, false).is_empty());
+    }
+}

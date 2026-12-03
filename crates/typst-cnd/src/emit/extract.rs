@@ -1416,3 +1416,224 @@ pub fn citation_form_str(form: Option<CitationForm>) -> Option<String> {
         .to_string(),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use typst_library::introspection::TagFlags;
+    use typst_library::text::{RawContent, TextElem};
+
+    use super::*;
+
+    fn text(text: &str) -> Content {
+        TextElem::packed(text)
+    }
+
+    fn seq(children: Vec<Content>) -> Content {
+        SequenceElem::new(children).pack()
+    }
+
+    const FLAGS: TagFlags = TagFlags { introspectable: true, tagged: false };
+
+    /// `element` as realization lays it out: its start tag, the `body`, its
+    /// end tag. Each element of a test needs its own `id`.
+    fn tagged(mut element: Content, id: u128, body: Vec<Content>) -> Content {
+        let location = Location::new(id);
+        element.set_location(location);
+        let mut children = vec![TagElem::packed(Tag::Start(element, FLAGS))];
+        children.extend(body);
+        children.push(TagElem::packed(Tag::End(location, 0, FLAGS)));
+        seq(children)
+    }
+
+    fn strong(id: u128, body: Vec<Content>) -> Content {
+        tagged(StrongElem::new(seq(vec![])).pack(), id, body)
+    }
+
+    fn emph(id: u128, body: Vec<Content>) -> Content {
+        tagged(EmphElem::new(seq(vec![])).pack(), id, body)
+    }
+
+    fn code(id: u128, source: &str) -> Content {
+        let raw = RawElem::new(RawContent::Text(source.into())).pack();
+        tagged(raw.clone(), id, vec![raw])
+    }
+
+    fn marks(content: &Content) -> Vec<(&'static str, i64, i64)> {
+        extract_rich(content, &no_source)
+            .marks
+            .iter()
+            .map(|mark| {
+                let kind = [STRONG, EMPH, CODE, SUB, SUP]
+                    .into_iter()
+                    .find(|kind| *kind == mark.kind)
+                    .expect("a known mark kind");
+                (kind, mark.start, mark.end)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn plain_text_reads_through_sequences_and_marks() {
+        let content = seq(vec![text("a "), strong(1, vec![text("b")]), text(" c")]);
+        assert_eq!(extract_text(&content), "a b c");
+    }
+
+    #[test]
+    fn a_mark_covers_exactly_the_words_it_wraps() {
+        let content =
+            seq(vec![text("one "), strong(1, vec![text("two")]), text(" three")]);
+        assert_eq!(marks(&content), [(STRONG, 4, 7)]);
+    }
+
+    #[test]
+    fn adjacent_runs_of_one_kind_merge_into_one_mark() {
+        let content = seq(vec![
+            strong(1, vec![text("ab")]),
+            strong(2, vec![text("cd")]),
+            text("e"),
+        ]);
+        assert_eq!(marks(&content), [(STRONG, 0, 4)]);
+    }
+
+    #[test]
+    fn marks_of_different_kinds_overlap_in_canonical_order() {
+        // Ordered by start, then end, then kind.
+        let content =
+            seq(vec![text("a"), strong(1, vec![text("b"), emph(2, vec![text("cd")])])]);
+        assert_eq!(marks(&content), [(STRONG, 1, 4), (EMPH, 2, 4)]);
+        let content = seq(vec![emph(1, vec![strong(2, vec![text("ab")])]), text("c")]);
+        assert_eq!(marks(&content), [(EMPH, 0, 2), (STRONG, 0, 2)]);
+    }
+
+    #[test]
+    fn mark_offsets_count_code_points_not_bytes_or_utf16_units() {
+        // "é" is two bytes, "😀" four bytes and two UTF-16 units: each is
+        // one code point.
+        let content = seq(vec![text("é😀"), strong(1, vec![text("b😀")]), text("c")]);
+        let extracted = extract_rich(&content, &no_source);
+        assert_eq!(extracted.value, "é😀b😀c");
+        assert_eq!(marks(&content), [(STRONG, 2, 4)]);
+    }
+
+    #[test]
+    fn inline_code_is_a_mark_over_its_own_text() {
+        let content = seq(vec![text("x "), code(1, "ab"), text(" y")]);
+        assert_eq!(extract_rich(&content, &no_source).value, "x ab y");
+        assert_eq!(marks(&content), [(CODE, 2, 4)]);
+    }
+
+    #[test]
+    fn a_mark_around_code_keeps_its_range_and_the_code_stays_whole() {
+        // Code is atomic: the mark around it spans it whole, and the code
+        // mark keeps its own range.
+        let content =
+            seq(vec![text("x "), strong(1, vec![text("y "), code(2, "ab"), text(" z")])]);
+        assert_eq!(marks(&content), [(STRONG, 2, 8), (CODE, 4, 6)]);
+        let content = seq(vec![strong(1, vec![text("ab"), code(2, "cd")])]);
+        assert_eq!(marks(&content), [(STRONG, 0, 4), (CODE, 2, 4)]);
+        let content = seq(vec![strong(1, vec![text("a"), code(2, "bc")]), text("d")]);
+        assert_eq!(marks(&content), [(STRONG, 0, 3), (CODE, 1, 3)]);
+    }
+
+    #[test]
+    fn a_mark_with_no_text_is_dropped() {
+        let content = seq(vec![text("a"), strong(1, vec![]), text("b")]);
+        assert!(marks(&content).is_empty());
+    }
+
+    #[test]
+    fn a_mark_left_open_covers_the_rest_of_the_text() {
+        let location = Location::new(1);
+        let mut element = StrongElem::new(seq(vec![])).pack();
+        element.set_location(location);
+        let content = seq(vec![
+            text("a "),
+            TagElem::packed(Tag::Start(element, FLAGS)),
+            text("bc"),
+        ]);
+        assert_eq!(marks(&content), [(STRONG, 2, 4)]);
+    }
+
+    fn math_text(text_: &str) -> Content {
+        text(text_)
+    }
+
+    #[test]
+    fn math_linear_reads_text_in_order() {
+        let body = seq(vec![math_text("a"), math_text("+"), math_text("b")]);
+        assert_eq!(math_linear(&body), "a+b");
+    }
+
+    #[test]
+    fn math_linear_writes_attachments_fractions_and_roots() {
+        use typst_library::math::{AttachElem, FracElem, RootElem};
+
+        let sup = AttachElem::new(math_text("x")).with_t(Some(math_text("2"))).pack();
+        assert_eq!(math_linear(&sup), "x^2");
+
+        let sub = AttachElem::new(math_text("x")).with_b(Some(math_text("i"))).pack();
+        assert_eq!(math_linear(&sub), "x_i");
+
+        // An operand longer than one character is parenthesized.
+        let long = AttachElem::new(math_text("x"))
+            .with_t(Some(seq(vec![math_text("n"), math_text("+"), math_text("1")])))
+            .pack();
+        assert_eq!(math_linear(&long), "x^(n+1)");
+
+        let frac = FracElem::new(
+            seq(vec![math_text("a"), math_text("+"), math_text("b")]),
+            math_text("2"),
+        )
+        .pack();
+        assert_eq!(math_linear(&frac), "(a+b)/2");
+
+        // A root is a call, as in Typst's math syntax.
+        let root = RootElem::new(math_text("x")).pack();
+        assert_eq!(math_linear(&root), "sqrt(x)");
+        let root =
+            RootElem::new(seq(vec![math_text("x"), math_text("+"), math_text("1")]))
+                .pack();
+        assert_eq!(math_linear(&root), "sqrt(x+1)");
+    }
+
+    #[test]
+    fn math_linear_of_nothing_is_empty() {
+        assert_eq!(math_linear(&seq(vec![])), "");
+    }
+
+    #[test]
+    fn a_label_prefix_is_the_leaves_the_body_starts_with() {
+        // A heading numbered "1." followed by its text, the numbering being
+        // what the default show rule adds.
+        let space = || SpaceElem::shared().clone();
+        let body = seq(vec![text("1."), space(), text("Intro")]);
+        let numbering = seq(vec![text("1."), space()]);
+        assert_eq!(prefix_len(&body, &numbering), 2);
+        let rest = drop_leaves(&body, 2);
+        assert_eq!(extract_text(&rest), "Intro");
+    }
+
+    #[test]
+    fn a_body_that_does_not_start_with_the_prefix_keeps_everything() {
+        let space = || SpaceElem::shared().clone();
+        let numbering = seq(vec![text("1."), space()]);
+        // A custom rule that laid something else out first.
+        let body =
+            seq(vec![text("Chapter"), space(), text("1."), space(), text("Intro")]);
+        assert_eq!(prefix_len(&body, &numbering), 0);
+        // A body shorter than the prefix.
+        assert_eq!(prefix_len(&text("1."), &numbering), 0);
+        // No prefix at all.
+        assert_eq!(prefix_len(&body, &seq(vec![])), 0);
+    }
+
+    #[test]
+    fn spacing_between_prefix_pieces_is_skipped_but_other_leaves_are_not() {
+        let numbering = seq(vec![text("1."), text("x")]);
+        let indented =
+            seq(vec![text("1."), HElem::hole().clone(), text("x"), text("Intro")]);
+        assert_eq!(prefix_len(&indented, &numbering), 3);
+        let interrupted = seq(vec![text("1."), text("y"), text("x")]);
+        assert_eq!(prefix_len(&interrupted, &numbering), 0);
+    }
+}
