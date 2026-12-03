@@ -5841,7 +5841,7 @@ fn the_document_language_is_the_majority_one_when_none_is_set() {
         [
             ("An English opening with one Wort.".into(), Some("en".into())),
             (
-                "Un long paragraphe en français, avec bien plus de mots que l'ouverture."
+                "Un long paragraphe en français, avec bien plus de mots que l\u{2019}ouverture."
                     .into(),
                 None
             ),
