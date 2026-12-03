@@ -9,7 +9,7 @@ use std::fs;
 use common::{all_nodes, first_paragraph};
 use typst::Feature;
 use typst_cnd::{
-    CndDocument, CndNode, cnd_from_document,
+    CndNode, cnd_from_document,
     world::{CndWorld, built_at_now, source_info},
 };
 
@@ -23,7 +23,7 @@ fn table_cells(source: &str, a11y: bool) -> Vec<(String, bool)> {
     if a11y {
         world = world.with_features([Feature::A11yExtras]);
     }
-    let doc = typst::compile::<CndDocument>(&world)
+    let doc = typst_cnd::compile(&world)
         .output
         .unwrap_or_else(|errors| panic!("compile failed: {errors:?}"));
     let read = world.input_files();
@@ -130,7 +130,7 @@ fn a_grid_declaring_a_header_keeps_plain_cells() {
     fs::write(&input, "#grid(columns: 2, grid.header[A][B], [1], [2])")
         .expect("write source");
     let mut world = CndWorld::new(&input).expect("world");
-    let doc = typst::compile::<CndDocument>(&world).output.expect("compile");
+    let doc = typst_cnd::compile(&world).output.expect("compile");
     let read = world.input_files();
     let cnd = cnd_from_document(&doc, source_info(&world, read), built_at_now());
     let layout = all_nodes(&cnd.nodes)

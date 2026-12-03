@@ -10,8 +10,8 @@ use std::path::Path;
 use std::process::Command;
 
 use typst::foundations::Dict;
+use typst_cnd::Cnd;
 use typst_cnd::world::{CndWorld, source_info};
-use typst_cnd::{Cnd, CndDocument};
 
 const MAIN: &str = r#"#set document(title: "Hash Probe", author: "Test")
 = Probe
@@ -137,7 +137,7 @@ fn the_library_path_matches_the_binary() {
 
     let mut world =
         CndWorld::new_with_inputs(&dir.path().join("main.typ"), Dict::default()).unwrap();
-    typst::compile::<CndDocument>(&world).output.expect("compile");
+    typst_cnd::compile(&world).output.expect("compile");
     let read = world.input_files();
     let library = source_info(&world, read).hash;
 
