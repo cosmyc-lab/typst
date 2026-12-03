@@ -5936,8 +5936,8 @@ fn every_reference_marker_is_an_edge_of_its_own() {
         ref_occurrences(item),
         [some("a", "label link"), some("a", "Section\u{a0}1")]
     );
-    // A heading's references are read as authored, with no span: two
-    // markers of one target are the same span-less edge, kept once.
+    // A heading is read as rendered: each of its two markers is an edge of
+    // its own, with the span of its rendered reference.
     let heading = all_nodes(&cnd.nodes)
         .into_iter()
         .find_map(|node| match node {
@@ -5945,7 +5945,10 @@ fn every_reference_marker_is_an_edge_of_its_own() {
             _ => None,
         })
         .expect("the second heading");
-    assert_eq!(ref_occurrences(heading), [("a".to_string(), None)]);
+    assert_eq!(
+        ref_occurrences(heading),
+        [some("a", "Section\u{a0}1"), some("a", "Section\u{a0}1")]
+    );
     assert_eq!(incoming_count(&cnd.nodes, "a"), 3, "three texts reference it");
 }
 
