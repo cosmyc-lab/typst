@@ -6,8 +6,8 @@ use common::{
     cnd_for_example, codepoint_slice, figure_by_label, find_by_label, find_heading,
     find_lists, find_paragraph, find_terms, first_paragraph, footnote_pairs,
     heading_by_label, incoming_count, label_exists, list_starting_with, mark_slices,
-    node_types, outer_lists, paragraph_at, paragraph_values, ref_pairs, span_slices,
-    value, walk_nodes,
+    node_types, outer_lists, paragraph_at, paragraph_text, paragraph_values, ref_pairs,
+    span_slices, value, walk_nodes,
 };
 use typst_cnd::{CndNode, RichText};
 
@@ -605,14 +605,18 @@ fn a_citation_in_a_caption_reads_as_rendered() {
 #[test]
 fn ref_never_lands_on_an_unlabelled_target() {
     // Over every example: an edge names a label a node carries, and no
-    // heading holds an edge, since no example but `math_refs.typ` and
-    // `label_texts_realized.typ` writes a reference in a heading's own text
-    // (pinned in `refs_written_in_a_heading_or_caption_sit_there` and
-    // `a_reference_in_a_heading_reads_as_rendered`).
+    // heading holds an edge, since no example but `math_refs.typ`,
+    // `label_texts_realized.typ` and `refs_per_occurrence.typ` writes a
+    // reference in a heading's own text (pinned in
+    // `refs_written_in_a_heading_or_caption_sit_there`,
+    // `a_reference_in_a_heading_reads_as_rendered` and
+    // `every_reference_marker_is_an_edge_of_its_own`).
     for path in all_example_files() {
         let name = path.file_name().and_then(|n| n.to_str()).expect("name");
-        let refs_in_headings =
-            matches!(name, "math_refs.typ" | "label_texts_realized.typ");
+        let refs_in_headings = matches!(
+            name,
+            "math_refs.typ" | "label_texts_realized.typ" | "refs_per_occurrence.typ"
+        );
         let cnd = cnd_for_example(name);
         let nodes = all_nodes_full(&cnd);
         let carries = |label: &str| {
@@ -770,4 +774,54 @@ fn a_replaced_edge_word_under_a_decorating_rule_stays() {
     assert_eq!(heading_by_label(&cnd, "limit").text.value, "Lead Corp words");
     assert_eq!(heading_by_label(&cnd, "deco-acme-first").text.value, "Acme Corp first");
     assert_eq!(heading_by_label(&cnd, "deco-acme-last").text.value, "About Acme Corp");
+}
+
+/// Each `refs` edge of `text` as `(label, the text its span covers)`, in
+/// span order; a span-less edge covers `None`.
+fn ref_occurrences(text: &RichText) -> Vec<(String, Option<String>)> {
+    let mut refs: Vec<_> = text.refs.iter().collect();
+    refs.sort_by_key(|edge| edge.text_span.clone());
+    refs.into_iter()
+        .map(|edge| {
+            let covered =
+                edge.text_span.as_ref().map(|span| codepoint_slice(&text.value, span));
+            (edge.label.clone(), covered)
+        })
+        .collect()
+}
+
+#[test]
+fn every_reference_marker_is_an_edge_of_its_own() {
+    let cnd = cnd_for_example("refs_per_occurrence.typ");
+    assert_refs_resolve(&cnd.nodes);
+    let some =
+        |label: &str, covered: &str| (label.to_string(), Some(covered.to_string()));
+    let par = paragraph_text(&cnd, "See the target");
+    assert_eq!(
+        ref_occurrences(par),
+        [
+            some("a", "the target"),
+            some("a", "Section\u{a0}1"),
+            some("a", "Section\u{a0}1")
+        ]
+    );
+    let item = paragraph_text(&cnd, "An item");
+    assert_eq!(
+        ref_occurrences(item),
+        [some("a", "label link"), some("a", "Section\u{a0}1")]
+    );
+    // A heading is read as rendered: each of its two markers is an edge of
+    // its own, with the span of its rendered reference.
+    let heading = all_nodes(&cnd.nodes)
+        .into_iter()
+        .find_map(|node| match node {
+            CndNode::Heading(h) if h.text.value.starts_with("Back to") => Some(&h.text),
+            _ => None,
+        })
+        .expect("the second heading");
+    assert_eq!(
+        ref_occurrences(heading),
+        [some("a", "Section\u{a0}1"), some("a", "Section\u{a0}1")]
+    );
+    assert_eq!(incoming_count(&cnd.nodes, "a"), 3, "three texts reference it");
 }

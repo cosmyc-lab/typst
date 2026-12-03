@@ -2,11 +2,12 @@ mod common;
 
 use common::{
     all_list_item_texts, all_nodes, all_nodes_full, all_texts, assert_cnd_contract,
-    assert_pool_refs_resolve, assert_refs_resolve, cnd_for_example, codepoint_slice,
-    figure_by_label, find_by_label, find_heading, find_lists, find_terms,
-    first_paragraph, footnote_pairs, footnote_text, footnote_with, heading_by_label,
-    item_text, list_starting_with, node_types, occurrences, paragraph_at, paragraph_text,
-    paragraph_texts_in_order, paragraph_values, ref_pairs, span_slices, word_counts,
+    assert_labels_globally_unique, assert_pool_refs_resolve, assert_refs_resolve,
+    cnd_for_example, codepoint_slice, figure_by_label, find_by_label, find_heading,
+    find_lists, find_terms, first_paragraph, footnote_pairs, footnote_text,
+    footnote_with, heading_by_label, item_text, label_exists, list_starting_with,
+    node_types, occurrences, paragraph_at, paragraph_text, paragraph_texts_in_order,
+    paragraph_values, ref_pairs, span_slices, word_counts,
 };
 use typst_cnd::{CndNode, cnd_to_json};
 
@@ -424,4 +425,43 @@ fn a_footnote_marker_stays_out_of_the_heading_path() {
     assert_eq!(heading.text.value, "Noted1");
     assert_eq!(span_slices(&heading.text, &footnote_pairs(&heading.text)), ["1"]);
     assert_eq!(heading.heading_path.last().map(String::as_str), Some("1.2. Noted"));
+}
+
+#[test]
+fn a_restarted_footnote_counter_keeps_labels_unique() {
+    let cnd = cnd_for_example("footnote_counter_restart.typ");
+    let labels: Vec<&str> =
+        cnd.footnotes.iter().map(|note| note.label.as_str()).collect();
+    assert_eq!(labels, ["1", "2", "1~2"]);
+    assert_labels_globally_unique(&cnd);
+    assert_pool_refs_resolve(&cnd);
+    // Each marker points at its own note, whatever number it shows.
+    let note_of = |label: &str| {
+        let note = cnd.footnotes.iter().find(|note| note.label == label).unwrap();
+        footnote_text(note)
+    };
+    let first = paragraph_text(&cnd, "First");
+    let first_notes: Vec<String> =
+        first.footnotes.iter().map(|edge| note_of(&edge.label)).collect();
+    assert_eq!(first_notes, ["Note A1", "Note A2"]);
+    let second = paragraph_text(&cnd, "Second");
+    let second_notes: Vec<String> =
+        second.footnotes.iter().map(|edge| note_of(&edge.label)).collect();
+    assert_eq!(second_notes, ["Note B1"]);
+    // The marker's span still covers the number the document shows.
+    let span = second.footnotes[0].text_span.as_ref().expect("a span");
+    assert_eq!(codepoint_slice(&second.value, span), "1");
+}
+
+#[test]
+fn a_footnote_number_a_node_carries_takes_a_suffix() {
+    let cnd = cnd_for_example("footnote_label_clash.typ");
+    assert!(label_exists(&cnd.nodes, "1"), "the heading keeps its label");
+    let labels: Vec<&str> =
+        cnd.footnotes.iter().map(|note| note.label.as_str()).collect();
+    assert_eq!(labels, ["1~2"]);
+    assert_labels_globally_unique(&cnd);
+    let par = paragraph_text(&cnd, "A paragraph with a note");
+    let edges: Vec<&str> = par.footnotes.iter().map(|edge| edge.label.as_str()).collect();
+    assert_eq!(edges, ["1~2"]);
 }
