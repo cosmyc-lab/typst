@@ -26,7 +26,8 @@ fn table_cells(source: &str, a11y: bool) -> Vec<(String, bool)> {
     let doc = typst::compile::<CndDocument>(&world)
         .output
         .unwrap_or_else(|errors| panic!("compile failed: {errors:?}"));
-    let cnd = cnd_from_document(&doc, source_info(&world), built_at_now());
+    let read = world.input_files();
+    let cnd = cnd_from_document(&doc, source_info(&world, read), built_at_now());
     let table = all_nodes(&cnd.nodes)
         .into_iter()
         .find_map(|node| match node {
@@ -128,9 +129,10 @@ fn a_grid_declaring_a_header_keeps_plain_cells() {
     let input = dir.path().join("main.typ");
     fs::write(&input, "#grid(columns: 2, grid.header[A][B], [1], [2])")
         .expect("write source");
-    let world = CndWorld::new(&input).expect("world");
+    let mut world = CndWorld::new(&input).expect("world");
     let doc = typst::compile::<CndDocument>(&world).output.expect("compile");
-    let cnd = cnd_from_document(&doc, source_info(&world), built_at_now());
+    let read = world.input_files();
+    let cnd = cnd_from_document(&doc, source_info(&world, read), built_at_now());
     let layout = all_nodes(&cnd.nodes)
         .into_iter()
         .find_map(|node| match node {
