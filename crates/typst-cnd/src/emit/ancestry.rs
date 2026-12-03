@@ -79,6 +79,7 @@ use typst_library::text::{Locale, RawElem};
 use typst_library::visualize::ImageElem;
 use typst_syntax::{FileId, Span};
 
+use crate::emit::shown_quotes::ShownQuotes;
 use crate::emit::{admonition, extract};
 
 /// The body of a container, which holds the nodes laid out in it. Each is
@@ -173,6 +174,8 @@ impl SlotKey {
 /// Which of a laid-out element's ancestors matter to the emit pipeline.
 #[derive(Debug, Default)]
 pub struct Ancestry {
+    /// What the page shows for each smart quote, see [`ShownQuotes`].
+    shown_quotes: ShownQuotes,
     /// Paragraphs that are part of an enclosing paragraph's own content,
     /// mapped to that paragraph. Emitting both would duplicate the text; the
     /// enclosing one absorbs the nested one's footnote/citation/reference
@@ -284,6 +287,18 @@ impl Ancestry {
         ancestry.settle_fragments(paged.introspector().as_ref());
         ancestry.settle_brackets();
         ancestry
+    }
+
+    /// The scope of the label text owned by `owner` (see
+    /// [`Ancestry::label_lang_of`]).
+    pub fn label_scope(&self, owner: Location) -> Option<Location> {
+        self.label_scopes.get(&owner).copied()
+    }
+
+    /// What the page shows for each smart quote, handed over to the
+    /// extraction (see [`crate::emit::shown_quotes::install`]).
+    pub fn take_shown_quotes(&mut self) -> ShownQuotes {
+        std::mem::take(&mut self.shown_quotes)
     }
 
     /// Give what was laid out after a start marker that no end marker
@@ -1082,6 +1097,9 @@ struct Open {
     /// [`Ancestry::lang_of`]): an element made of text, or a label text's
     /// scope (see [`label_owner`]).
     counts_locale: bool,
+    /// Whether the smart quotes laid out inside it are recorded under it
+    /// (see [`ShownQuotes`]): a text a walk is made of.
+    holds_quotes: bool,
 }
 
 /// An open paragraph, as [`covering_par`] needs it.
@@ -1159,8 +1177,10 @@ fn label_owner(inner: &Content, stack: &[Open]) -> Option<Location> {
             .find(|open| open.slot.is_some_and(|slot| slot.kind() == kind))
             .map(|open| open.location)
     };
-    if inner.elem() == FigureCaption::ELEM {
-        return owner(SlotKind::FigureBody);
+    if let Some(caption) = inner.to_packed::<FigureCaption>() {
+        // A floating figure's body marker is not found in the float's frame:
+        // the caption names its figure.
+        return owner(SlotKind::FigureBody).or_else(|| caption.figure_location.flatten());
     }
     if admonition::is_title(inner) {
         return owner(SlotKind::AdmonitionBody);
@@ -1758,6 +1778,10 @@ fn walk(
                     glyphs_outside_artifact: 0,
                     is_text_node: is_par || is_text_node(inner),
                     counts_locale: is_par || is_text_node(inner) || label_owner.is_some(),
+                    holds_quotes: is_par
+                        || is_text_node(inner)
+                        || label_owner.is_some()
+                        || inner.elem() == FootnoteEntry::ELEM,
                 });
             }
             FrameItem::Tag(Tag::End(location, ..)) => {
@@ -1804,6 +1828,12 @@ fn walk(
                 }
             }
             FrameItem::Text(text) => {
+                let scopes: Vec<Location> = stack
+                    .iter()
+                    .filter(|open| open.holds_quotes)
+                    .map(|open| open.location)
+                    .collect();
+                ancestry.shown_quotes.record(text, &scopes);
                 let in_artifact = scope.in_artifact(stack);
                 let locale = Locale::new(text.lang, text.region);
                 if !in_artifact {

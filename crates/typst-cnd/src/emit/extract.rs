@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ops::{ControlFlow, Range};
 
 use ecow::EcoString;
@@ -15,12 +16,14 @@ use typst_library::model::{
     PdfMarkerTagKind, QuoteElem, RefElem, StrongElem, Supplement, TableElem, TermsElem,
 };
 use typst_library::text::{
-    HighlightElem, LinebreakElem, RawElem, StrikeElem, SubElem, SuperElem, UnderlineElem,
+    HighlightElem, LinebreakElem, RawElem, SmartQuoteElem, StrikeElem, SubElem,
+    SuperElem, UnderlineElem,
 };
 use typst_library::visualize::ImageElem;
 use typst_syntax::{FileId, Span};
 
 use crate::emit::linear::math_linear;
+use crate::emit::shown_quotes;
 use crate::rich_text::{
     CODE, EMPH, HIGHLIGHT, MATH, Mark, RawSource, STRIKE, STRONG, SUB, SUP, UNDERLINE,
     canonical_marks, trim_rebase,
@@ -486,6 +489,9 @@ struct MarkerCtx<'a> {
     /// is still empty), so that `Before #pdf.artifact[x] after.` reads
     /// "Before after.".
     collapse_space: bool,
+    /// How many smart quotes of each span this walk has met, to find the
+    /// one the page shows for the next (see [`shown_quotes`]).
+    quotes_met: HashMap<Span, usize>,
 }
 
 struct MarkFrame {
@@ -585,6 +591,8 @@ fn walk(content: &Content, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
     if content.elem() == ArtifactElem::ELEM {
         ctx.excluded_any = true;
         ctx.collapse_space = true;
+        // Its quotes are laid out in this text all the same: count them.
+        count_quotes(content, ctx);
         return;
     }
 
@@ -603,6 +611,11 @@ fn walk(content: &Content, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
         if content.with::<dyn PlainText>().is_some()
             || content.to_packed::<LinebreakElem>().is_some()
         {
+            // Its quotes are laid out in this text all the same: count them,
+            // so the next one is read at its own place.
+            if content.is::<SmartQuoteElem>() {
+                shown_quote(content, ctx);
+            }
             return;
         }
         for (_, value) in content.fields() {
@@ -644,7 +657,7 @@ fn walk(content: &Content, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
     }
 
     if let Some(textable) = content.with::<dyn PlainText>() {
-        push_plain(textable, out, ctx);
+        push_plain(content, textable, out, ctx);
         return;
     }
 
@@ -771,9 +784,20 @@ const SOFT_HYPHEN: char = '\u{ad}';
 /// Append an element's plain text, dropping its leading whitespace after an
 /// excluded scope or spacing (see [`MarkerCtx::collapse_space`]). A soft
 /// hyphen (U+00AD) only marks where the word may break, and is dropped.
-fn push_plain(textable: &dyn PlainText, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
+///
+/// A smart quote is written as the page shows it ([`shown_quotes`]), its
+/// straight fallback only when the layout showed nothing for it.
+fn push_plain(
+    content: &Content,
+    textable: &dyn PlainText,
+    out: &mut EcoString,
+    ctx: &mut MarkerCtx<'_>,
+) {
     let before = out.len();
-    textable.plain_text(out);
+    match shown_quote(content, ctx) {
+        Some(shown) => out.push_str(&shown),
+        None => textable.plain_text(out),
+    }
     if out[before..].contains(SOFT_HYPHEN) {
         let added: String = out[before..].chars().filter(|c| *c != SOFT_HYPHEN).collect();
         out.truncate(before);
@@ -790,6 +814,47 @@ fn push_plain(textable: &dyn PlainText, out: &mut EcoString, ctx: &mut MarkerCtx
         }
     }
     ctx.pos += out[before..].chars().count() as i64;
+}
+
+/// Count the smart quotes in `content`, as unrealized: they are laid out
+/// but not written, so the next one is read at its own place.
+fn count_quotes(content: &Content, ctx: &mut MarkerCtx<'_>) {
+    // A footnote's body is laid out in its entry, another text.
+    if content.is::<FootnoteElem>() {
+        return;
+    }
+    if content.is::<SmartQuoteElem>() {
+        shown_quote(content, ctx);
+    }
+    for (_, value) in content.fields() {
+        count_quotes_in(value, ctx);
+    }
+}
+
+fn count_quotes_in(value: Value, ctx: &mut MarkerCtx<'_>) {
+    match value {
+        Value::Content(content) => count_quotes(&content, ctx),
+        Value::Array(array) => {
+            for value in array {
+                count_quotes_in(value, ctx);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The text the page shows for a smart quote: the language's quote, an
+/// apostrophe, a prime, or the straight quote when smart quotes are off or
+/// the `quotes` are the author's. `None` for any other element.
+fn shown_quote(content: &Content, ctx: &mut MarkerCtx<'_>) -> Option<EcoString> {
+    if !content.is::<SmartQuoteElem>() {
+        return None;
+    }
+    let span = content.span();
+    let nth = ctx.quotes_met.entry(span).or_default();
+    let shown = shown_quotes::shown(span, *nth);
+    *nth += 1;
+    shown
 }
 
 /// Walk an element met as authored, in a label text ([`label_text`]):
@@ -836,7 +901,7 @@ fn walk_bare(content: &Content, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) ->
         raw = push_equation(content, &equation.body, out, ctx);
         math_edges(&equation.body, ctx);
     } else if let Some(textable) = content.with::<dyn PlainText>() {
-        push_plain(textable, out, ctx);
+        push_plain(content, textable, out, ctx);
     } else {
         for (_, value) in content.fields() {
             walk_value(value, out, ctx);

@@ -20,7 +20,7 @@ use typst_utils::PicoStr;
 
 use crate::emit::ancestry::Ancestry;
 use crate::emit::convert::{self, ConvertContext};
-use crate::emit::{pools, refs};
+use crate::emit::{pools, refs, shown_quotes};
 use crate::location::LocationAssigner;
 use crate::model::{
     BibEntry, CND_VERSION, Cnd, DocDate, DocMetadata, Footnote, SourceInfo,
@@ -107,7 +107,9 @@ impl Output for CndDocument {
         // Containment is read off the laid-out frames: `Introspector::query`
         // returns a flat list, but the emit pipeline must know which located
         // elements sit inside a paragraph or inside page furniture.
-        let ancestry = Ancestry::from_document(&paged, engine);
+        let mut ancestry = Ancestry::from_document(&paged, engine);
+        // The extraction reads the quotation marks as the page shows them.
+        let _shown_quotes = shown_quotes::install(ancestry.take_shown_quotes());
         let lang = doc_lang(&info, content, styles, &ancestry);
 
         let mut ctx = realize_and_convert(

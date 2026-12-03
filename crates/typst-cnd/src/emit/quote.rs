@@ -1,11 +1,12 @@
 use ecow::EcoString;
 use typst_library::engine::Engine;
 use typst_library::foundations::{Packed, StyleChain};
-use typst_library::introspection::Introspector;
+use typst_library::introspection::{Introspector, Location};
 use typst_library::model::{Attribution, QuoteElem};
 
 use crate::emit::convert::{self, Records, Synthetic, TextRecord};
 use crate::emit::extract::{extract_text, label_text, source_text};
+use crate::emit::shown_quotes;
 use crate::location::placeholder_location;
 use crate::model::{QuoteNode, RichText, TextSlot};
 
@@ -31,11 +32,14 @@ pub fn convert(
     quote: &Packed<QuoteElem>,
     styles: StyleChain,
     lang: Option<EcoString>,
+    attribution_scope: Option<Location>,
 ) -> typst_library::diag::SourceResult<(QuoteNode, Records)> {
-    let attribution = quote
-        .attribution
-        .get_cloned(styles)
-        .map(|attribution| attribution_text(engine, &attribution));
+    // The attribution is laid out in a paragraph of its own: its quotes are
+    // read there, not among the body's.
+    let attribution = quote.attribution.get_cloned(styles).map(|attribution| {
+        let _scoped = attribution_scope.map(|scope| shown_quotes::within(&[scope]));
+        attribution_text(engine, &attribution)
+    });
 
     let id = uuid::Uuid::new_v4();
     let packed = quote.clone().pack();

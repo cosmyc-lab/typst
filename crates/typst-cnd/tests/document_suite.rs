@@ -666,7 +666,9 @@ fn complex_semantic_all_node_types_and_xrefs() {
     assert_eq!(value(&hopper[0].attribution), Some("Grace Hopper"));
     assert_eq!(
         paragraph_values(&hopper[0].children),
-        ["The most dangerous phrase in the language is: we've always done it this way."]
+        [
+            "The most dangerous phrase in the language is: we\u{2019}ve always done it this way."
+        ]
     );
 
     let grid_fig = find_by_label(&cnd.nodes, "fig-grid-zones").expect("grid");
@@ -1506,6 +1508,8 @@ fn example_files_exist() {
         "marks.typ",
         "bib_rich.typ",
         "lang.typ",
+        "smartquotes.typ",
+        "smartquotes_containers.typ",
         "table_kinds.typ",
         "figure_description.typ",
         "ref_exact_targets.typ",
@@ -5444,7 +5448,7 @@ fn admonition_title_is_a_label_text() {
         .expect("the foreign title");
     assert_eq!(foreign.title.as_ref().unwrap().lang.as_deref(), Some("de"));
     let body = first_paragraph(&foreign.children);
-    assert_eq!(body, "A body in the document's language.");
+    assert_eq!(body, "A body in the document\u{2019}s language.");
     let CndNode::Paragraph(par) = &foreign.children[0] else { unreachable!() };
     assert_eq!(par.text.lang, None, "the body keeps the document's language");
 }
@@ -5837,7 +5841,7 @@ fn the_document_language_is_the_majority_one_when_none_is_set() {
         [
             ("An English opening with one Wort.".into(), Some("en".into())),
             (
-                "Un long paragraphe en français, avec bien plus de mots que l'ouverture."
+                "Un long paragraphe en français, avec bien plus de mots que l\u{2019}ouverture."
                     .into(),
                 None
             ),
@@ -6098,4 +6102,164 @@ fn a_float_drawn_before_its_place_is_on_the_page_it_is_drawn_on() {
         .iter()
         .find(|node| matches!(node, CndNode::Heading(h) if h.text.value == "Closing"));
     assert_eq!(closing.map(|node| node.base().location.page), Some(2));
+}
+
+#[test]
+fn smart_quotes_are_kept_as_the_page_shows_them() {
+    let cnd = cnd_for_example("smartquotes.typ");
+    let value = |needle: &str| paragraph_text(&cnd, needle).value.clone();
+    assert_eq!(
+        value("English:"),
+        "English: she said \u{201c}hello\u{201d} and it\u{2019}s \u{2018}fine\u{2019}, \
+         \u{201c}outer \u{2018}inner\u{2019} outer\u{201d} at 5\u{2032}."
+    );
+    // French: the guillemets carry their narrow no-break spaces.
+    assert_eq!(
+        value("Français"),
+        "Français : elle dit \u{ab}\u{202f}bonjour\u{202f}\u{bb} et l\u{2019}autre \
+         \u{ab}\u{202f}mot\u{202f}\u{bb} ici."
+    );
+    assert_eq!(
+        value("Deutsch:"),
+        "Deutsch: er sagte \u{201e}Hallo\u{201c} und \u{201a}ja\u{2018}."
+    );
+    assert_eq!(
+        value("Schweiz:"),
+        "Schweiz: er sagte \u{ab}Hallo\u{bb} und \u{2039}ja\u{203a}."
+    );
+}
+
+#[test]
+fn disabled_and_custom_smart_quotes_follow_their_settings() {
+    let cnd = cnd_for_example("smartquotes.typ");
+    let value = |needle: &str| paragraph_text(&cnd, needle).value.clone();
+    assert_eq!(value("Disabled:"), "Disabled: she said \"dumb\" and it's plain.");
+    assert_eq!(value("Custom:"), "Custom: she said (custom) here.");
+    assert_eq!(value("Mixed:"), "Mixed: [[single]] and \u{201c}double\u{201d}.");
+    // `alternative` has the French default quotes back.
+    assert_eq!(value("Alternative:"), "Alternative: elle dit \u{201c}bonjour\u{201d}.");
+}
+
+#[test]
+fn a_mark_stays_on_its_words_after_a_quote_of_two_code_points() {
+    let cnd = cnd_for_example("smartquotes.typ");
+    let text = paragraph_text(&cnd, "Français");
+    // The opening guillemet is two code points: the mark's offsets move
+    // with it and still slice the words it covers.
+    assert_eq!(mark_slices(text, typst_cnd::STRONG), ["\u{ab}\u{202f}mot\u{202f}\u{bb}"]);
+}
+
+#[test]
+fn a_footnote_keeps_its_quotes_as_shown() {
+    let cnd = cnd_for_example("smartquotes.typ");
+    let note = cnd
+        .footnotes
+        .iter()
+        .flat_map(|note| all_texts(&note.children))
+        .find(|text| text.value.starts_with("Note:"))
+        .expect("the footnote's text");
+    assert_eq!(note.value, "Note: it\u{2019}s \u{201c}quoted\u{201d}.");
+}
+
+#[test]
+fn a_quote_laid_out_in_several_texts_is_read_in_each() {
+    let cnd = cnd_for_example("smartquotes.typ");
+    let value = |needle: &str| paragraph_text(&cnd, needle).value.clone();
+    // The same function in English, then in French.
+    assert_eq!(value("Reuse-en:"), "Reuse-en: \u{201c}one\u{201d}.");
+    assert_eq!(value("Reuse-fr:"), "Reuse-fr: \u{ab}\u{202f}deux\u{202f}\u{bb}.");
+    // The same function alone, then nested in itself (Typst's quoter reads
+    // the second quote as a close, the last as an apostrophe then an open).
+    assert_eq!(value("Nest-a:"), "Nest-a: \u{2018}a\u{2019}.");
+    assert_eq!(value("Nest-b:"), "Nest-b: \u{2018}\u{2019}b\u{2019}\u{2018}.");
+    // A heading whose entry the outline lays out first, in English.
+    let heading = all_nodes(&cnd.nodes)
+        .into_iter()
+        .find_map(|node| match node {
+            CndNode::Heading(heading) if heading.text.value.contains("Titre") => {
+                Some(heading.text.value.clone())
+            }
+            _ => None,
+        })
+        .expect("the French heading");
+    assert_eq!(heading, "\u{ab}\u{202f}Titre\u{202f}\u{bb}");
+}
+
+/// The value of the first text of the CND holding `needle`.
+fn text_holding(cnd: &typst_cnd::Cnd, needle: &str) -> String {
+    all_nodes_full(cnd)
+        .into_iter()
+        .flat_map(|node| node.texts())
+        .find(|text| text.value.contains(needle))
+        .unwrap_or_else(|| panic!("no text holding {needle:?}"))
+        .value
+        .clone()
+}
+
+#[test]
+fn a_container_text_reads_its_own_quotes() {
+    let cnd = cnd_for_example("smartquotes_containers.typ");
+    let held = |needle: &str| text_holding(&cnd, needle);
+    let (open, close) = ("\u{ab}\u{202f}", "\u{202f}\u{bb}");
+    // Term labels share their list's scope: each is read in its own.
+    assert_eq!(held("tone"), "\u{201c}tone\u{201d}");
+    assert_eq!(held("tthree"), format!("{open}tthree{close}"));
+    // A description holds its term, which it leaves out.
+    assert_eq!(held("Dnone"), "Dnone \u{201c}done\u{201d}.");
+    assert_eq!(held("Dtwo"), format!("Dtwo {open}dtwo{close}."));
+    // An attribution does not read its quote's body.
+    assert_eq!(held("Auteur"), format!("{open}Auteur{close}"));
+    assert_eq!(held("Qbody"), "Qbody: \u{201c}body\u{201d}.");
+    // A paragraph skipping an excluded scope still counts its quotes.
+    assert_eq!(held("Artpar"), format!("Artpar: then {open}vrai{close}."));
+}
+
+#[test]
+fn quotes_in_a_list_item_a_cell_a_caption_and_a_title_are_kept() {
+    let cnd = cnd_for_example("smartquotes_containers.typ");
+    let held = |needle: &str| text_holding(&cnd, needle);
+    let (open, close) = ("\u{ab}\u{202f}", "\u{202f}\u{bb}");
+    assert_eq!(
+        held("Litem"),
+        format!("Litem: \u{201c}one\u{201d} and {open}deux{close}.")
+    );
+    assert_eq!(held("Ccell"), format!("Ccell: {open}cellule{close}"));
+    assert_eq!(held("Capt"), format!("Capt: {open}l\u{e9}gende{close}"));
+    assert_eq!(held("Atitle"), format!("Atitle {open}titre{close}"));
+}
+
+#[test]
+fn a_custom_quote_of_several_characters_in_a_right_to_left_text_is_whole() {
+    let cnd = cnd_for_example("smartquotes_containers.typ");
+    let text = text_holding(&cnd, "Rtl");
+    assert!(text.contains("\u{ab}~\u{633}\u{644}\u{627}\u{645}~\u{bb}"), "{text:?}");
+    assert!(text.contains("\u{ab}~\u{639}\u{627}\u{644}\u{645}~\u{bb}"), "{text:?}");
+}
+
+#[test]
+fn a_box_holding_an_artifact_does_not_shift_the_quotes_after_it() {
+    let cnd = cnd_for_example("smartquotes_containers.typ");
+    assert_eq!(
+        text_holding(&cnd, "Boxpar"),
+        "Boxpar: then \u{ab}\u{202f}vrai\u{202f}\u{bb}."
+    );
+}
+
+#[test]
+fn a_floating_figures_caption_keeps_its_quotes() {
+    let cnd = cnd_for_example("smartquotes_containers.typ");
+    let (open, close) = ("\u{ab}\u{202f}", "\u{202f}\u{bb}");
+    for (needle, word) in [("Fltop", "haut"), ("Flbot", "bas"), ("Flpar", "parent")] {
+        assert_eq!(text_holding(&cnd, needle), format!("{needle} {open}{word}{close}"));
+    }
+}
+
+#[test]
+fn a_footnote_in_a_boxed_artifact_does_not_shift_the_quotes_after_it() {
+    let cnd = cnd_for_example("smartquotes_containers.typ");
+    // The note's quotes are laid out in the footnote entry, not the paragraph.
+    assert_eq!(
+        text_holding(&cnd, "Fnpar"),
+        "Fnpar: then \u{ab}\u{202f}vrai\u{202f}\u{bb}."
+    );
 }

@@ -771,7 +771,22 @@ pub fn convert_from_introspector(
                 ancestry.lang_of(location)
             }
             .filter(|lang| *lang != doc_lang),
+            term_scopes: ancestry
+                .item_slots(location)
+                .iter()
+                .filter(|slot| slot.kind() == SlotKind::TermDescription)
+                .map(|slot| ancestry.label_scope(slot.location()))
+                .collect(),
+            attribution_scope: attributions
+                .iter()
+                .find(|(quote, _)| *quote == location)
+                .and_then(|(_, par)| par.location()),
         };
+        // The texts it extracts are read where the page laid them out: its
+        // own, or a label text's (a caption, a title) scope.
+        let scopes: Vec<Location> =
+            ancestry.label_scope(location).into_iter().chain([location]).collect();
+        let _scoped = crate::emit::shown_quotes::within(&scopes);
         if let Some(node) = dispatch(engine, introspector, &content, site, styles, ctx)? {
             nodes.push((location, node));
         }
@@ -1154,6 +1169,11 @@ struct Site {
     /// The language of the element's text, when it differs from the
     /// document's (see `Ancestry::lang_of`).
     lang: Option<EcoString>,
+    /// For a term list, the scope of each term's label (see
+    /// `Ancestry::label_scope`), which holds that text alone.
+    term_scopes: Vec<Option<Location>>,
+    /// For a block quote, the paragraph its attribution is laid out in.
+    attribution_scope: Option<Location>,
 }
 
 /// Convert one element into its node, registering the records.
@@ -1175,8 +1195,14 @@ fn dispatch(
         ctx.register(node.base.id, record);
         CndNode::Paragraph(node)
     } else if let Some(quote) = content.to_packed::<QuoteElem>() {
-        let (node, records) =
-            quote::convert(engine, introspector, quote, styles, site.lang)?;
+        let (node, records) = quote::convert(
+            engine,
+            introspector,
+            quote,
+            styles,
+            site.lang,
+            site.attribution_scope,
+        )?;
         ctx.register_records(records);
         CndNode::Quote(node)
     } else if let Some(list) = content.to_packed::<ListElem>() {
@@ -1188,7 +1214,8 @@ fn dispatch(
         ctx.register(node.base.id, record);
         CndNode::List(node)
     } else if let Some(terms) = content.to_packed::<TermsElem>() {
-        let (node, record) = list::from_terms(engine, introspector, terms)?;
+        let (node, record) =
+            list::from_terms(engine, introspector, terms, &site.term_scopes)?;
         ctx.register(node.base.id, record);
         CndNode::Terms(node)
     } else if let Some(raw) = content.to_packed::<RawElem>() {
