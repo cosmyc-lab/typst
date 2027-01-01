@@ -7,6 +7,9 @@
     // drawn, whatever that is.
     let seen(item) = (item.at("post", default: it => it))((none,)) == (none,)
     let (nodes, edges) = (all-nodes.filter(seen), all-edges.filter(seen))
+    // Where every place is a length, the one on the grid is not a number, and
+    // such a node is not even equal to itself.
+    let nodes = nodes.map(node => node + (pos: (xyz: node.pos.xyz)))
     let name-of(node) = node.at("name", default: none)
     let is-blank(node) = node.label in (none, [], [])
     // A text without an outline that no edge ends in is about what it is set
@@ -88,6 +91,17 @@
       })
       if around.len() > 0 { key(around.sorted(key: group => group.size.at(0) + group.size.at(1)).first()) }
     }
+    // The same, or the group an end is given by its name: among places given
+    // by lengths, the package has it end at one of the nodes the group holds.
+    let ends-of(edge) = {
+      let given = edge.at("vertices", default: ())
+      let said = if given.len() > 1 { (given.first(), given.last()) } else { (none, none) }
+      said.zip((edge.final-vertices.first(), edge.final-vertices.last())).map(((name, vertex)) => {
+        let is-it(node) = type(name) == label and name-of(node) == name
+        let found = groups.filter(group => "text" in group or not is-blank(group)).find(is-it)
+        if found != none { key(found) } else { at(vertex) }
+      })
+    }
     // Whether an edge leaves from another one, or ends in it.
     let on(point, (a, b)) = {
       let (x, y) = (b.at(0) - a.at(0), b.at(1) - a.at(1))
@@ -96,8 +110,8 @@
       let share = if long > 0pt { along / calc.pow(long / 1pt, 2) } else { 0 }
       share >= 0 and share <= 1 and near(point, (a.at(0) + x * share, a.at(1) + y * share)) < 1pt
     }
-    let branches(edge) = (edge.final-vertices.first(), edge.final-vertices.last()).any(end => {
-      at(end) == none and edges.any(other => other != edge and other.final-vertices.windows(2).any(line => on(end, line)))
+    let branches(edge) = ends-of(edge).zip((edge.final-vertices.first(), edge.final-vertices.last())).any(((found, end)) => {
+      found == none and edges.any(other => other != edge and other.final-vertices.windows(2).any(line => on(end, line)))
     })
     // A mark is resolved by now and has lost its name: what it is made of
     // says which it is.
@@ -105,7 +119,7 @@
       let has(field) = field in mark
       let kind = if has("many") {
         "count"
-      } else if not mark.at("tip", default: true) {
+      } else if mark.at("tip", default: true) == false {
         "tail"
       } else if has("stealth") and mark.stealth < 0 {
         "diamond"
@@ -121,8 +135,20 @@
       }
       (pos: mark.at("pos", default: none), kind: kind, count: count)
     }
+    // An arrow in the middle of a line points as one at its end does.
+    let marks-of(edge) = {
+      let marks = edge.marks.map(mark-of)
+      let middle = edge.marks.zip(marks).filter(((_, said)) => said.kind == "head" and said.pos not in (0, 1))
+      let sides = middle.map(((mark, _)) => if mark.at("rev", default: false) { 0 } else { 1 }).dedup()
+      if sides.len() != 1 { return marks }
+      let side = sides.first()
+      // What an end says itself stands.
+      let is-said(mark) = mark.pos in (0, 1) and (mark.kind == "head" or (mark.pos == side and mark.kind in ("bar", "count")))
+      if marks.any(is-said) { return marks }
+      marks.filter(mark => mark.pos != side) + ((pos: side, kind: "head", count: none),)
+    }
     let outlines(node) = if type(node.extrude) == array { node.extrude.dedup().len() } else { 1 }
-    let ends = edges.map(edge => (edge.final-vertices.first(), edge.final-vertices.last()).map(at)).flatten()
+    let ends = edges.map(ends-of).flatten()
     let tied = groups.filter(group => ("text" in group or not is-blank(group)) and key(group) in ends)
     let said = (
       vertices: (named + tied).map(node => (
@@ -131,11 +157,11 @@
         double: outlines(node) > 1 and node.stroke != none,
       )),
       edges: edges.filter(edge => not edge.is-crossing-background).map(edge => (
-        "from": at(edge.final-vertices.first()),
-        "to": at(edge.final-vertices.last()),
+        "from": ends-of(edge).first(),
+        "to": ends-of(edge).last(),
         text: edge.label,
         branch: branches(edge),
-        marks: edge.marks.map(mark-of),
+        marks: marks-of(edge),
       )),
       groups: groups.map(group => (text: group.at("text", default: group.label), holds: named.filter(node => inside(node, group)).map(key))),
       says: names.filter(pair => not is-blank(pair.node)).map(pair => (pair.node.label, " in ", pair.note.label)) + more.map(pair => (pair.node.label, ": ", pair.note.label)),

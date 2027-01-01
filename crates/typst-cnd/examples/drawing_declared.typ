@@ -7,6 +7,8 @@
 
 #figure(diagram(mark: (pos: 1.0, many: true, one: true, zero: false))[User][Order], caption: [Counts])
 
+#figure(diagram(mark: (pos: 0.5, tip: none, rev: true, sharpness: 20deg))[Hole][Particle], caption: [Middle])
+
 // Blocks and wires, as the adapter of a package that draws them says it.
 #figure(caption: [Blocks], {
   [#metadata((

@@ -496,6 +496,7 @@ fn a_known_package_says_what_it_drew() {
             ("Heads", "Kinase → Ras; Ras → x′1"),
             ("Bar", "MDM2 ⊣ p53"),
             ("Counts", "User — Order, 1 to 1..n"),
+            ("Middle", "Particle → Hole"),
             (
                 "Blocks",
                 "g1: AND gate; PC (Q) → ROM (A) (address); ROM (RD) — g1 (in0); g1 — Z; \

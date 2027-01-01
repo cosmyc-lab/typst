@@ -755,17 +755,34 @@ fn a_table_a_package_lays_out_has_its_cells() {
     );
 }
 
-/// An author's function that a package calls finds the marks of the adapter
-/// where it expects a cell's own content: the document is read without them.
+/// An author's function that the package calls finds a cell as they wrote it,
+/// without the marks of the adapter, and the table keeps its cells.
 #[test]
 fn a_table_whose_author_reads_its_cells_is_read() {
+    let cnd = cnd_for_example("table_mapped.typ");
+    let [CndNode::Table(table)] = &cnd.nodes[..] else {
+        panic!("one table: {:?}", node_types(&cnd.nodes));
+    };
+    let said = |cell: &typst_cnd::Cell| {
+        let words = cell.children.iter().flat_map(CndNode::texts);
+        let words: Vec<String> = words.map(|text| text.value.to_string()).collect();
+        format!("{},{} {}", cell.row, cell.col, words.join(" "))
+    };
+    let said: Vec<String> = table.cells.iter().map(said).collect();
+    assert_eq!(said, ["0,0 1", "0,1 20", "1,0 3", "1,1 40", "2,0 4", "2,1 60"]);
+}
+
+/// When an author's function still fails because of an adapter, the document
+/// is read without it.
+#[test]
+fn an_adapter_an_author_function_fails_on_leaves_the_document() {
     let cnd = cnd_for_example("table_adapter_fails.typ");
     let nodes = all_nodes(&cnd.nodes).into_iter();
     let said: Vec<String> = nodes
         .flat_map(|node| node.texts())
         .map(|text| text.value.to_string())
         .collect();
-    assert_eq!(said, ["1", "20", "3", "40", "4", "60"]);
+    assert_eq!(said, ["12"]);
 }
 
 /// A figure that floats out of a cell is drawn after the row's next cells and
