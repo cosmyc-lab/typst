@@ -4,26 +4,27 @@ use std::sync::Arc;
 use comemo::Track;
 use ecow::{EcoString, EcoVec, eco_vec};
 use rustc_hash::FxHashSet;
-use typst::World;
+use typst::{Feature, Library, World};
 use typst_layout::{PagedDocument, PagedIntrospector, layout_document};
-use typst_library::diag::{SourceDiagnostic, SourceResult, Warned, error};
+use typst_library::diag::{FileResult, SourceDiagnostic, SourceResult, Warned, error};
 use typst_library::engine::{Engine, Route, Sink, Traced};
 use typst_library::format::DocumentFormatOptions;
 use typst_library::foundations::{
-    Content, Datetime, Label, Output, Selector, SequenceElem, Smart, StyleChain,
-    StyledElem, Target, TargetElem, Value,
+    Bytes, Content, Datetime, Duration, Label, Output, Selector, SequenceElem, Smart,
+    StyleChain, StyledElem, Target, TargetElem, Value,
 };
 use typst_library::introspection::{
-    CounterUpdateElem, Introspector, MetadataElem, StateUpdateElem,
+    CounterUpdateElem, Introspector, Location, MetadataElem, StateUpdateElem,
 };
 use typst_library::model::{Document, DocumentInfo, ParbreakElem};
-use typst_library::text::{Locale, SpaceElem, TextElem};
-use typst_syntax::Span;
-use typst_utils::{PicoStr, Protected};
+use typst_library::text::{Font, FontBook, Locale, SpaceElem, TextElem};
+use typst_syntax::{FileId, Source, Span, VirtualRoot};
+use typst_utils::{LazyHash, PicoStr, Protected};
+use uuid::Uuid;
 
 use crate::emit::ancestry::Ancestry;
 use crate::emit::convert::{self, ConvertContext};
-use crate::emit::{pools, refs, shown_quotes, spans};
+use crate::emit::{formula_contexts, page_content, pools, refs, shown_quotes, spans};
 use crate::location::LocationAssigner;
 use crate::model::{
     BibEntry, CND_VERSION, Cnd, DocDate, DocMetadata, Footnote, SourceInfo,
@@ -46,6 +47,20 @@ pub struct CndDocument {
     /// The paged layout the document was read from, kept so the same pages
     /// can be exported (a PDF, a page image) without a second layout.
     paged: PagedDocument,
+    /// See [`CndDocument::drawings`].
+    drawings: Vec<Drawn>,
+    /// See [`CndDocument::header`].
+    header: Vec<Location>,
+}
+
+/// A node that shows something no file holds, and where it is laid out.
+#[derive(Debug, Clone, Copy)]
+pub struct Drawn {
+    pub id: Uuid,
+    /// The element whose start opens it.
+    pub start: Location,
+    /// The element whose end closes it, most often the same one.
+    pub end: Location,
 }
 
 impl CndDocument {
@@ -80,6 +95,18 @@ impl CndDocument {
     pub fn paged(&self) -> &PagedDocument {
         &self.paged
     }
+
+    /// The nodes that show something no file holds, a drawing or an image
+    /// made from bytes.
+    pub fn drawings(&self) -> &[Drawn] {
+        &self.drawings
+    }
+
+    /// The decorative images the first page shows above everything the CND
+    /// holds, a logo most often. No node has them.
+    pub fn header(&self) -> &[Location] {
+        &self.header
+    }
 }
 
 impl Document for CndDocument {
@@ -108,12 +135,97 @@ impl Document for CndDocument {
 /// is read from its last layout. The conversion's own introspections are
 /// not part of the convergence analysis, and its warnings come after the
 /// ones that analysis gives.
+///
+/// When it fails elsewhere than in the project's own files, or in a function
+/// of the project that a package called, the adapters of the drawing packages
+/// may be why: the document is compiled again without them, and that result
+/// stands.
 pub fn compile(world: &dyn World) -> Warned<SourceResult<CndDocument>> {
-    let Warned { output, warnings } = typst::compile::<Laid>(world);
+    compile_as::<false>(world)
+}
+
+/// [`compile`], for a process that compiles nothing after: what the layout
+/// memoized is let go as soon as it serves no more, and its memory goes to
+/// the conversion and to the exports.
+///
+/// It clears comemo's cache, which the whole process shares.
+pub fn compile_last(world: &dyn World) -> Warned<SourceResult<CndDocument>> {
+    compile_as::<true>(world)
+}
+
+fn compile_as<const LAST: bool>(world: &dyn World) -> Warned<SourceResult<CndDocument>> {
+    let compiled = compile_once::<LAST>(world);
+    let in_project = |id: Option<FileId>| {
+        id.is_some_and(|id| matches!(id.root(), VirtualRoot::Project))
+    };
+    let own = |error: &SourceDiagnostic| {
+        in_project(error.span.id())
+            && error.trace.iter().all(|point| in_project(point.span.id()))
+    };
+    if world.library().features.is_enabled(Feature::CndAdapters)
+        && let Err(errors) = &compiled.output
+        && !errors.iter().all(own)
+    {
+        return compile_once::<LAST>(&Unadapted::new(world));
+    }
+    compiled
+}
+
+/// A world whose library runs no adapter.
+struct Unadapted<'a> {
+    world: &'a dyn World,
+    library: LazyHash<Library>,
+}
+
+impl<'a> Unadapted<'a> {
+    fn new(world: &'a dyn World) -> Self {
+        let mut library = Library::clone(world.library());
+        library.features = library.features.without(Feature::CndAdapters);
+        Self { world, library: LazyHash::new(library) }
+    }
+}
+
+impl World for Unadapted<'_> {
+    fn library(&self) -> &LazyHash<Library> {
+        &self.library
+    }
+
+    fn book(&self) -> &LazyHash<FontBook> {
+        self.world.book()
+    }
+
+    fn main(&self) -> FileId {
+        self.world.main()
+    }
+
+    fn source(&self, id: FileId) -> FileResult<Source> {
+        self.world.source(id)
+    }
+
+    fn file(&self, id: FileId) -> FileResult<Bytes> {
+        self.world.file(id)
+    }
+
+    fn font(&self, index: usize) -> Option<Font> {
+        self.world.font(index)
+    }
+
+    fn today(&self, offset: Option<Duration>) -> Option<Datetime> {
+        self.world.today(offset)
+    }
+}
+
+fn compile_once<const LAST: bool>(
+    world: &dyn World,
+) -> Warned<SourceResult<CndDocument>> {
+    let Warned { output, warnings } = typst::compile::<Laid<LAST>>(world);
     let laid = match output {
         Ok(laid) => laid,
         Err(errors) => return Warned { output: Err(errors), warnings },
     };
+    if LAST {
+        comemo::evict(0);
+    }
 
     // One sink for both, so that a warning the conversion repeats is kept
     // once, as within a compilation.
@@ -131,13 +243,14 @@ pub fn compile(world: &dyn World) -> Warned<SourceResult<CndDocument>> {
 }
 
 /// The paged layout a CND is read from, and the content it was laid out
-/// from: the output of each layout iteration of [`compile`].
-struct Laid {
+/// from: the output of each layout iteration of [`compile`], or of
+/// [`compile_last`].
+struct Laid<const LAST: bool> {
     paged: PagedDocument,
     content: Content,
 }
 
-impl Output for Laid {
+impl<const LAST: bool> Output for Laid<LAST> {
     fn target() -> Target {
         Target::Paged
     }
@@ -148,6 +261,11 @@ impl Output for Laid {
         styles: StyleChain,
     ) -> SourceResult<Self> {
         let paged = layout_document(engine, content, styles)?;
+        if LAST {
+            // What this iteration did not use was laid out by one before the
+            // last: the next would not either.
+            comemo::evict(1);
+        }
         Ok(Self { paged, content: content.clone() })
     }
 
@@ -162,9 +280,9 @@ impl Output for Laid {
 ///
 /// Keep in sync with `compile_impl` in `crates/typst/src/lib.rs`: the
 /// styles, the tracers and the route it gives its engine.
-fn convert_laid(
+fn convert_laid<const LAST: bool>(
     world: &dyn World,
-    laid: Laid,
+    laid: Laid<LAST>,
     sink: &mut Sink,
 ) -> SourceResult<CndDocument> {
     let library = world.library();
@@ -213,8 +331,11 @@ fn convert_paged(
     // Spans are resolved through an index of each file, built once.
     let _spans = spans::install();
     let mut ancestry = Ancestry::from_document(&paged, engine);
+    page_content::admit(engine, &mut ancestry, &paged);
     // The extraction reads the quotation marks as the page shows them.
     let _shown_quotes = shown_quotes::install(ancestry.take_shown_quotes());
+    let _formula_contexts =
+        formula_contexts::install(engine, introspector.as_ref(), styles);
     let lang = doc_lang(&info, content, styles, &ancestry);
 
     let mut ctx = realize_and_convert(
@@ -227,11 +348,13 @@ fn convert_paged(
     )?;
     ctx.artifact_locations = ancestry.artifact_locations().clone();
     refs::rebuild_label_index(&mut ctx, introspector.as_ref());
-    convert::apply_metadata(&mut ctx);
-
     // Bibliography pool must precede cross-reference resolution so a
     // `@key` citation (a RefElem) is kept out of the `refs` index.
     pools::build_bibliography_pool(engine, introspector.as_ref(), &mut ctx)?;
+    refs::name_anchors(&mut ctx, introspector.as_ref(), &ancestry);
+    convert::apply_metadata(&mut ctx);
+
+    refs::disambiguate_node_labels(&mut ctx);
     refs::resolve_refs(&mut ctx, introspector.as_ref());
 
     // `links` (ADR 0024, cnd-sdk): a label/location `LinkElem` folds
@@ -248,6 +371,8 @@ fn convert_paged(
 
     let mut footnotes = ctx.footnotes;
     let bibliography = ctx.bibliography;
+    let drawings = ctx.drawings;
+    let header = ctx.header;
     let mut nodes = ctx.roots;
     let mut assigner = LocationAssigner::new(
         introspector.clone(),
@@ -265,6 +390,8 @@ fn convert_paged(
         introspector,
         options,
         paged,
+        drawings,
+        header,
     })
 }
 

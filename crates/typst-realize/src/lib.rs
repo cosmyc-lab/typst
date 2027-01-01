@@ -66,6 +66,9 @@ pub fn realize<'a>(
         outside: matches!(kind, RealizationKind::Document { .. }),
         may_attach: false,
         saw_parbreak: false,
+        mark_par: false,
+        built_par: false,
+        interrupted_at: None,
         kind,
     };
 
@@ -107,6 +110,18 @@ struct State<'a, 'x, 'y, 'z> {
     may_attach: bool,
     /// Whether we visited any paragraph breaks.
     saw_parbreak: bool,
+    /// Fork-local (CND export): Whether the paragraph being finished is a
+    /// fully inline fragment, which is marked rather than built. See
+    /// [`mark_par`].
+    mark_par: bool,
+    /// Fork-local (CND export): Whether the paragraph about to be visited was
+    /// built from realized elements, unlike one written with `par`. See
+    /// [`realize_par`].
+    built_par: bool,
+    /// Fork-local (CND export): Where the sink ended when the fully inline
+    /// paragraph was first interrupted. Tags closed after it are not in the
+    /// paragraph.
+    interrupted_at: Option<usize>,
 }
 
 /// Defines a rule for how certain elements shall be grouped during realization.
@@ -360,8 +375,23 @@ fn visit_show_rules<'a>(
     // Determines whether and how to proceed with show rule application.
     let Some(Verdict { prepared, mut map, step }) = verdict(s.engine, content, styles)
     else {
+        // Fork-local (CND export): See below.
+        if let Some(done) = printed_par(content) {
+            visit(s, s.store(done), styles)?;
+            return Ok(true);
+        }
         return Ok(false);
     };
+
+    // Fork-local (CND export): The rules of the document are done with this
+    // paragraph, see `realize_par`.
+    if prepared
+        && !matches!(step, Some(ShowStep::Recipe(..)))
+        && let Some(done) = printed_par(content)
+    {
+        visit(s, s.store(done), styles)?;
+        return Ok(true);
+    }
 
     // Create a fresh copy that we can mutate.
     let mut output = Cow::Borrowed(content);
@@ -369,8 +399,24 @@ fn visit_show_rules<'a>(
     // If the element isn't yet prepared (we're seeing it for the first time),
     // prepare it.
     let mut tags = None;
+    let built_par = std::mem::take(&mut s.built_par);
     if !prepared {
+        let mut written = None;
+        if !built_par && marks_pars(s) && content.is::<ParElem>() {
+            // A rule of the document sees the body as it was written: it may
+            // tell by it a paragraph it has already made.
+            if matches!(step, Some(ShowStep::Recipe(..))) {
+                written = content.to_packed::<ParElem>().map(|par| par.body.clone());
+            }
+            realize_par(s, output.to_mut(), styles.chain(&map))?;
+        }
         tags = prepare(s.engine, s.locator, output.to_mut(), &mut map, styles)?;
+        if let Some(body) = written
+            && let Some(par) = output.to_mut().to_packed_mut::<ParElem>()
+        {
+            let printed = std::mem::replace(&mut par.body, body);
+            par.printed.set(Some(printed));
+        }
     }
 
     // Apply a show rule step, if there is one.
@@ -805,12 +851,24 @@ fn visit_filter_rules<'a>(
 
 /// Finishes all grouping.
 fn finish(s: &mut State) -> SourceResult<()> {
+    let late = match s.interrupted_at {
+        Some(end) if marks_pars(s) && is_fully_inline_or_neutral(s) => {
+            s.sink.split_off(end)
+        }
+        _ => Vec::new(),
+    };
     finish_grouping_while(s, |s| {
         // If this is a fragment realization and all we've got is inline and
         // neutral content, don't turn it into a paragraph.
         if is_fully_inline_or_neutral(s) {
             if let RealizationKind::Fragment { kind } = &mut s.kind {
                 **kind = FragmentKind::Inline;
+            }
+            // CND export needs the text of every fragment in a locatable
+            // `ParElem`. See `Feature::CndSemantics`.
+            if marks_pars(s) {
+                s.mark_par = true;
+                return true;
             }
             s.groupings.pop();
             collapse_spaces(&mut s.sink, 0);
@@ -819,6 +877,7 @@ fn finish(s: &mut State) -> SourceResult<()> {
             !s.groupings.is_empty()
         }
     })?;
+    s.sink.extend(late.into_iter().filter(|(c, _)| !c.is::<SpaceElem>()));
 
     // In paragraph and math realization, spaces are top-level.
     if matches!(s.kind, RealizationKind::Par | RealizationKind::Math) {
@@ -839,6 +898,7 @@ fn finish_interrupted(s: &mut State, local: &Styles) -> SourceResult<()> {
             s.groupings.iter().any(|grouping| (grouping.rule.interrupt)(elem))
                 && if is_fully_inline_or_neutral(s) {
                     s.groupings[0].interrupted = true;
+                    s.interrupted_at.get_or_insert(s.sink.len());
                     false
                 } else {
                     true
@@ -1190,13 +1250,6 @@ fn in_non_par_grouping(s: &mut State) -> bool {
 /// spans the whole sink (with the exception of leading tags and neutral
 /// elements).
 fn is_fully_inline_or_neutral(s: &State) -> bool {
-    // CND export needs every fragment body to become a real, locatable
-    // `ParElem`; flattening it to loose inline content makes the text
-    // invisible to `Introspector::query`. See `Feature::CndSemantics`.
-    if s.engine.world.library().features.is_enabled(Feature::CndSemantics) {
-        return false;
-    }
-
     if let RealizationKind::Fragment { .. } = s.kind
         && !s.saw_parbreak
         && let [grouping] = s.groupings.as_slice()
@@ -1221,11 +1274,77 @@ fn finish_par(mut grouped: Grouped) -> SourceResult<()> {
     let elems = grouped.get();
     let span = select_span(elems);
     let (body, trunk) = repack(elems);
+    let elem = ParElem::new(body).pack().spanned(span);
+    if grouped.s.mark_par {
+        return mark_par(grouped, elem, trunk);
+    }
 
     // Create and visit the paragraph.
     let s = grouped.end();
-    let elem = ParElem::new(body).pack().spanned(span);
+    s.built_par = true;
     visit(s, s.store(elem), trunk)
+}
+
+/// Fork-local (CND export): Whether the text of a fully inline fragment is
+/// marked as a paragraph. See `Feature::CndSemantics`.
+fn marks_pars(s: &State) -> bool {
+    s.engine.world.library().features.is_enabled(Feature::CndSemantics)
+}
+
+/// Fork-local (CND export): Leaves the grouped inline-level elements as they
+/// are, between the tags of the paragraph they would make.
+///
+/// The fragment is laid out as inline content, exactly as without
+/// `Feature::CndSemantics` (no first-line indent, no hanging indent, no show
+/// rule for paragraphs), and its text can still be located.
+fn mark_par<'a>(
+    grouped: Grouped<'a, '_, '_, '_, '_>,
+    mut elem: Content,
+    styles: StyleChain<'a>,
+) -> SourceResult<()> {
+    let Grouped { s, start } = grouped;
+    s.mark_par = false;
+    let mut map = Styles::new();
+    let tags = prepare(s.engine, s.locator, &mut elem, &mut map, styles)?;
+    if let Some((open, close)) = tags {
+        let open = s.store(TagElem::packed(open));
+        let close = s.store(TagElem::packed(close));
+        s.sink.insert(start, (open, styles));
+        s.sink.push((close, styles));
+    }
+    Ok(())
+}
+
+/// Fork-local (CND export): Realizes the body of a paragraph written with
+/// `par` before its tags are made, so that they hold what it prints: the text
+/// of its references, what its code returns. A paragraph built from markup
+/// holds that already. Its layout realizes the body again, which leaves
+/// realized elements as they are.
+fn realize_par(
+    s: &mut State,
+    elem: &mut Content,
+    styles: StyleChain,
+) -> SourceResult<()> {
+    let Some(par) = elem.to_packed_mut::<ParElem>() else { return Ok(()) };
+    let arenas = Arenas::default();
+    let body = std::mem::take(&mut par.body);
+    let pairs =
+        realize(RealizationKind::Par, s.engine, s.locator, &arenas, &body, styles)?;
+    par.body = repack_from(&pairs, styles.links().count());
+    Ok(())
+}
+
+/// Fork-local (CND export): The paragraph with the body it prints, when it
+/// still holds the one it was written with (see [`realize_par`]).
+fn printed_par(content: &Content) -> Option<Content> {
+    if !content.is::<ParElem>() {
+        return None;
+    }
+    let mut done = content.clone();
+    let par = done.to_packed_mut::<ParElem>()?;
+    par.body = par.printed.get_cloned(StyleChain::default())?;
+    par.printed.set(None);
+    Some(done)
 }
 
 /// Builds the `CiteGroup` from `CiteElem`s.
@@ -1531,8 +1650,12 @@ fn select_span(children: &[Pair]) -> Span {
 /// chain.
 fn repack<'a>(buf: &[Pair<'a>]) -> (Content, StyleChain<'a>) {
     let trunk = StyleChain::trunk_from_pairs(buf).unwrap_or_default();
-    let depth = trunk.links().count();
+    (repack_from(buf, trunk.links().count()), trunk)
+}
 
+/// Repacks pairs of content and style chains into content with the styles
+/// that come after the first `depth` links.
+fn repack_from(buf: &[Pair], depth: usize) -> Content {
     let mut seq = Vec::with_capacity(buf.len());
 
     for (chain, group) in buf.group_by_key(|&(_, s)| s) {
@@ -1547,5 +1670,5 @@ fn repack<'a>(buf: &[Pair<'a>]) -> (Content, StyleChain<'a>) {
         }
     }
 
-    (Content::sequence(seq), trunk)
+    Content::sequence(seq)
 }

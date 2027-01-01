@@ -28,6 +28,7 @@
 //! | vector | `vec(1, 2, 3)` | `(1, 2, 3)` |
 //! | cases | `cases(x &"if" x > 0, 0 &"else")` | `{x if x > 0; 0 else}` |
 //! | accent, over/underline | `hat(x)`, `overline(z)` | `x̂`, `z̅` (base, then the combining mark) |
+//! | struck out | `cancel(x)` | `cancel(x)` |
 //! | brace, bracket… with annotation | `underbrace(a + b, n)` | `(a + b)_n` (over: `^n`) |
 //! | line break | `a &= b \ &= c` | `a = b; = c` |
 //! | reference, citation | `#ref(<eq>)`, `#cite(<key>)` | `@eq`, `@key` |
@@ -49,14 +50,15 @@
 //!   separate rows with `; `.
 //!
 //! Limits: the body is read as evaluated, before realization. A show rule
-//! on a math element does not change the text, and a `context` expression
-//! in a formula, whose content only exists once realized, adds none.
+//! on a math element does not change the text. A `context` expression is
+//! run again to be read (see [`formula_contexts`]).
 
 use codex::styling::{MathStyle, MathVariant, to_style};
 use typst_library::foundations::{
-    Content, PlainText, SequenceElem, StyleChain, StyledElem, SymbolElem, Value,
+    Content, ContextElem, PlainText, SequenceElem, StyleChain, StyledElem, SymbolElem,
+    Value,
 };
-use typst_library::layout::HElem;
+use typst_library::layout::{HElem, HideElem};
 use typst_library::math::{
     AccentElem, AlignPointElem, AttachElem, BinomElem, CancelElem, CasesElem, ClassElem,
     EquationElem, FracElem, LimitsElem, LrElem, MatElem, MidElem, OpElem, OverbraceElem,
@@ -65,8 +67,10 @@ use typst_library::math::{
     UnderparenElem, UndershellElem, VecElem,
 };
 use typst_library::model::{CiteElem, RefElem};
-use typst_library::text::{LinebreakElem, SpaceElem, TextElem};
+use typst_library::text::{LinebreakElem, SpaceElem, StrikeElem, TextElem};
 use unicode_math_class::MathClass;
+
+use crate::emit::formula_contexts;
 
 /// The linear form of an equation body (see the module documentation).
 pub fn math_linear(body: &Content) -> String {
@@ -106,6 +110,9 @@ struct Line {
 impl Line {
     /// Append a token, after the pending gap.
     fn token(&mut self, text: &str) {
+        // What is only there for the layout: zero-width space and joiner.
+        let text = text.replace(['\u{200b}', '\u{2060}'], "");
+        let text = text.as_str();
         if text.is_empty() {
             return;
         }
@@ -134,6 +141,12 @@ impl Line {
             self.content(&styled.child, styles.chain(&styled.styles));
         } else if let Some(equation) = content.to_packed::<EquationElem>() {
             self.content(&equation.body, styles);
+        } else if content.is::<HideElem>() {
+            // A phantom: the room of an index printed elsewhere.
+        } else if content.is::<ContextElem>() {
+            if let Some(returned) = formula_contexts::returned_by(content) {
+                self.content(&returned, styles);
+            }
         } else if content.is::<SpaceElem>() {
             self.gap(Gap::Space);
         } else if let Some(h) = content.to_packed::<HElem>() {
@@ -185,6 +198,10 @@ impl Line {
             self.token(&format!("({})", joined(&vec.children, ", ", styles)));
         } else if let Some(cases) = content.to_packed::<CasesElem>() {
             self.token(&format!("{{{}}}", joined(&cases.children, "; ", styles)));
+        } else if let Some(cancel) = content.to_packed::<CancelElem>() {
+            self.token(&struck(&cancel.body, styles));
+        } else if let Some(strike) = content.to_packed::<StrikeElem>() {
+            self.token(&struck(&strike.body, styles));
         } else if let Some(op) = content.to_packed::<OpElem>() {
             self.content(&op.text, styles);
         } else if let Some(accent) = content.to_packed::<AccentElem>() {
@@ -255,11 +272,23 @@ impl Line {
     }
 }
 
+/// What a line strikes out: an `h` with a bar is Planck's reduced constant,
+/// drawn so by packages.
+fn struck(body: &Content, styles: StyleChain) -> String {
+    match linear(body, styles).as_str() {
+        "h" | "ℎ" => "ℏ".into(),
+        body => format!("cancel({body})"),
+    }
+}
+
 /// An attachment: the prescripts, the base, its primes, then its scripts.
 fn attach_text(attach: &AttachElem, styles: StyleChain) -> String {
     let script = |field: Option<Content>, mark: char| {
+        // An empty script raises or lowers nothing.
         field
-            .map(|content| format!("{mark}{}", part(&content, styles)))
+            .map(|content| part(&content, styles))
+            .filter(|text| !text.is_empty())
+            .map(|text| format!("{mark}{text}"))
             .unwrap_or_default()
     };
     let (primes, tr) = match attach.tr.get_cloned(styles) {
@@ -354,8 +383,6 @@ fn annotated<'a>(
 fn transparent_body(content: &Content) -> Option<&Content> {
     if let Some(elem) = content.to_packed::<MidElem>() {
         Some(&elem.body)
-    } else if let Some(elem) = content.to_packed::<CancelElem>() {
-        Some(&elem.body)
     } else if let Some(elem) = content.to_packed::<LimitsElem>() {
         Some(&elem.body)
     } else if let Some(elem) = content.to_packed::<ScriptsElem>() {
@@ -379,8 +406,8 @@ fn part(content: &Content, styles: StyleChain) -> String {
 }
 
 /// Whether an operand reads as one unit without parentheses: one symbol, a
-/// number, a word, a delimited group, a matrix, vector, cases, binomial or
-/// root, an operator, primes, a reference, or an accent over such a unit.
+/// number, a word, a delimited group, a matrix, vector, cases, binomial,
+/// root or struck out part, an operator, primes, a reference, or an accent over such a unit.
 fn is_atomic(content: &Content) -> bool {
     let content = unwrapped(content);
     if let Some(text) = content.to_packed::<TextElem>() {
@@ -398,6 +425,9 @@ fn is_atomic(content: &Content) -> bool {
     if let Some(body) = transparent_body(content) {
         return is_atomic(body);
     }
+    if let Some(returned) = formula_contexts::returned_by(content) {
+        return is_atomic(&returned);
+    }
     content.is::<SymbolElem>()
         || content.is::<LrElem>()
         || content.is::<MatElem>()
@@ -405,6 +435,8 @@ fn is_atomic(content: &Content) -> bool {
         || content.is::<CasesElem>()
         || content.is::<BinomElem>()
         || content.is::<RootElem>()
+        || content.is::<CancelElem>()
+        || content.is::<StrikeElem>()
         || content.is::<OpElem>()
         || content.is::<PrimesElem>()
         || content.is::<RefElem>()
@@ -580,7 +612,9 @@ mod tests {
             ("arrow(v)", "v\u{20d7}"),
             ("overline(z)", "z\u{305}"),
             ("underbrace(a + b, n)", "(a + b)_n"),
-            ("cancel(x)", "x"),
+            ("cancel(x)", "cancel(x)"),
+            ("p cancel(|) n", "p cancel(|) n"),
+            ("#strike[ℎ] omega", "ℏ ω"),
         ]);
     }
 

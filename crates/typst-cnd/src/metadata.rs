@@ -32,6 +32,26 @@ pub fn metadata_at(
     Ok(dict_value_to_metadata(&value))
 }
 
+/// Every update of the state, in document order, with the metadata in force
+/// after it.
+pub fn updates(
+    engine: &mut Engine,
+    introspector: &dyn Introspector,
+) -> Vec<(Location, Dict)> {
+    let state = metadata_state();
+    let updates = introspector.query(&state.select());
+    let updates = updates.iter().filter_map(|update| {
+        let location = update.location()?;
+        let after =
+            state_value_at(&state, engine, introspector.track(), location).ok()?;
+        match after {
+            Value::Dict(metadata) => Some((location, metadata)),
+            _ => None,
+        }
+    });
+    updates.collect()
+}
+
 fn dict_value_to_metadata(value: &Value) -> serde_json::Map<String, serde_json::Value> {
     let Value::Dict(dict) = value else {
         return serde_json::Map::new();

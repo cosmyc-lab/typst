@@ -74,5 +74,13 @@ fn assign_locations(
         if let Some(base) = locations.get(&node.id()) {
             *node.location_mut() = base.clone();
         }
+        // What a drawing holds is on the page of its figure.
+        if let CndNode::Figure(figure) = node {
+            for child in &mut figure.children {
+                if matches!(child, CndNode::Graph(_) | CndNode::Chart(_)) {
+                    *child.location_mut() = figure.base.location.clone();
+                }
+            }
+        }
     });
 }

@@ -5,7 +5,7 @@
 //! column-major for LTR text — top-to-bottom within a column, then the next
 //! column to the right.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use typst_library::foundations::Selector;
 use typst_library::introspection::{Introspector, Location};
 use typst_library::layout::Abs;
@@ -24,15 +24,20 @@ struct ReadingKey {
 ///
 /// An element the introspector does not know (a grid) is placed by its
 /// entry in `anchors`, the first element laid out inside it, just before
-/// that element.
+/// that element, or just after it when it is `after` it: a drawing in a line
+/// of text follows its paragraph, a paragraph the heading it opens with.
 pub fn sort_by_reading_order(
     items: &mut [(Location, typst_library::foundations::Content)],
     introspector: &dyn Introspector,
     doc_selector: &Selector,
     anchors: &FxHashMap<Location, Location>,
+    after: &FxHashSet<Location>,
 ) {
     items.sort_by_cached_key(|(location, _)| match anchors.get(location) {
-        Some(anchor) => (reading_key(introspector, doc_selector, *anchor), 0),
+        Some(anchor) => {
+            let after = after.contains(location);
+            (reading_key(introspector, doc_selector, *anchor), if after { 2 } else { 0 })
+        }
         None => (reading_key(introspector, doc_selector, *location), 1),
     });
 }

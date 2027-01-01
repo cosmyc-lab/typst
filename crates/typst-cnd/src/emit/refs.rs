@@ -1,10 +1,13 @@
-use typst_library::foundations::Label;
+use typst_library::foundations::{Label, StyleChain};
 use typst_library::introspection::Introspector;
+use typst_library::model::{FigureElem, FootnoteElem, HeadingElem};
 use uuid::Uuid;
 
+use crate::emit::ancestry::Ancestry;
 use crate::emit::convert::ConvertContext;
 use crate::emit::extract::LinkDest;
-use crate::model::{LinkRef, NodeRef, TextSlot};
+use crate::emit::pools::numbered_label;
+use crate::model::{CndNode, LinkRef, NodeRef, TextSlot};
 
 /// A `refs` edge before it reaches its source text.
 struct RefEdge {
@@ -12,7 +15,7 @@ struct RefEdge {
     slot: TextSlot,
     target: Uuid,
     /// The label the marker names; none for a location destination.
-    marker_label: Option<String>,
+    marker_label: Option<Label>,
     /// The marker's text span.
     span: Option<(i64, i64)>,
     /// Whether the edge comes from a marker the text walk met, one per
@@ -54,7 +57,7 @@ pub fn resolve_refs(ctx: &mut ConvertContext, introspector: &dyn Introspector) {
                         source: source_id,
                         slot: text.slot,
                         target,
-                        marker_label: Some(label.resolve().as_str().into()),
+                        marker_label: Some(label),
                         span,
                         occurrence,
                     });
@@ -67,7 +70,8 @@ pub fn resolve_refs(ctx: &mut ConvertContext, introspector: &dyn Introspector) {
 
 /// Put each edge on its source text, named by its target's label (ADR
 /// 0017). An edge from a marker lands only when the target carries exactly
-/// the label the marker names. One from a location destination names the
+/// the label the marker names, is made again by a show rule that gives it
+/// another, or is where the label is laid out (see [`name_anchors`]). One from a location destination names the
 /// target by the label it carries, and is dropped when it carries none:
 /// there is nothing to name it by.
 ///
@@ -83,7 +87,10 @@ fn set_refs(ctx: &mut ConvertContext, edges: Vec<RefEdge>) {
         .into_iter()
         .filter_map(|edge| {
             let label = labels.get(&edge.target)?.clone();
-            if edge.marker_label.is_some_and(|marker| marker != label) {
+            if edge.marker_label.is_some_and(|marker| {
+                marker.resolve().as_str() != label && !ctx.anchors.contains(&marker)
+            }) && !ctx.made_again.contains(&edge.target)
+            {
                 return None;
             }
             let text_span = edge.span.map(|(s, e)| vec![s, e]);
@@ -192,7 +199,7 @@ fn collect_link_edge(
                     source,
                     slot,
                     target,
-                    marker_label: Some(label.resolve().as_str().into()),
+                    marker_label: Some(*label),
                     span,
                     occurrence,
                 });
@@ -224,9 +231,10 @@ fn normalize_link_span(span: Option<(i64, i64)>) -> Option<Vec<i64>> {
 }
 
 /// The node that carries `label`: the one built from the element the label
-/// is attached to, and no other. A label whose element yields no node — on
-/// decorative content, in a drawing's body, on a node `assemble` dropped —
-/// names nothing in the CND, and a reference to it has no edge.
+/// is attached to or, for one a reference names and whose element is no node,
+/// the one it is laid out with (see [`name_anchors`]). A label on decorative
+/// content or on a node `assemble` dropped names nothing in the CND, and a
+/// reference to it has no edge.
 fn resolve_label(
     label: Label,
     ctx: &ConvertContext,
@@ -261,8 +269,125 @@ pub fn rebuild_label_index(ctx: &mut ConvertContext, introspector: &dyn Introspe
         }
         let Some(id) = resolve_label(label, ctx, introspector) else { continue };
         ctx.label_to_id.insert(label, id);
-        if let Some(record) = ctx.records.get_mut(&id) {
+        if let Some(record) = ctx.records.get_mut(&id)
+            && (!ctx.made_again.contains(&id) || introspector.query_label(label).is_ok())
+        {
             record.label = Some(label);
         }
+    }
+}
+
+/// Give a node to the labels that references and links name and that no node
+/// carries: those written on a group of blocks, on words of a paragraph or on
+/// an empty anchor (`#metadata(none) <a>`). The page's link leads to where the
+/// element is laid out, and so does the edge: to the first node in it, else to
+/// the node it is in, else to one beside it (see [`Ancestry::named_by`]).
+///
+/// The node takes the label when it has none, so that the edge can name it.
+/// Labels nothing names stay out: packages put them everywhere.
+///
+/// Call after [`rebuild_label_index`] and the bibliography, before the labels go on the nodes.
+pub fn name_anchors(
+    ctx: &mut ConvertContext,
+    introspector: &dyn Introspector,
+    ancestry: &Ancestry,
+) {
+    let mut named: Vec<Label> = Vec::new();
+    let mut referred: Vec<Label> = Vec::new();
+    // The labels whose references a show rule turns into links to another one:
+    // a glossary's `@key` leads to the entry, not to where the key is declared.
+    let mut turned: rustc_hash::FxHashSet<Label> = rustc_hash::FxHashSet::default();
+    #[expect(clippy::iter_over_hash_type, reason = "sorted below")]
+    for record in ctx.records.values() {
+        for text in &record.texts {
+            let links = text.link_markers.iter().map(|(dest, _)| dest);
+            let links = links.chain(&text.link_targets).filter_map(|dest| match dest {
+                LinkDest::Label(label) => Some(*label),
+                _ => None,
+            });
+            named.extend(links);
+            for (label, span) in &text.ref_markers {
+                let is_turned = text.link_markers.iter().any(|(dest, link)| {
+                    let (Some((start, end)), Some((from, to))) = (span, link) else {
+                        return false;
+                    };
+                    start <= from
+                        && to <= end
+                        && matches!(dest, LinkDest::Label(to) if to != label)
+                });
+                if is_turned {
+                    turned.insert(*label);
+                }
+            }
+            referred.extend(text.ref_markers.iter().map(|(label, _)| *label));
+            referred.extend(&text.ref_targets);
+        }
+    }
+    named.extend(referred.into_iter().filter(|label| !turned.contains(label)));
+    // Two labels may want one node: the first by name is the one it takes.
+    named.sort_by_key(|label| label.resolve());
+    named.dedup();
+
+    for label in named {
+        if ctx.bib_key_to_id.contains_key(&label)
+            || resolve_label(label, ctx, introspector).is_some()
+        {
+            continue;
+        }
+        let Ok(elem) = introspector.query_label(label) else { continue };
+        // A note is an entry of its pool. A heading or a figure with a caption is
+        // one of its own, which the node around it is not.
+        let is_own = elem.is::<FootnoteElem>()
+            || elem
+                .to_packed::<FigureElem>()
+                .is_some_and(|it| it.caption.get_ref(StyleChain::default()).is_some())
+            || elem.is::<HeadingElem>();
+        let Some(location) = elem
+            .location()
+            .filter(|location| !is_own && !ctx.artifact_locations.contains(location))
+        else {
+            continue;
+        };
+        let node = ancestry.named_by(location, |location| {
+            let id = ctx.location_to_id.get(&location)?;
+            ctx.records.contains_key(id).then_some(*id)
+        });
+        let Some(id) = node else { continue };
+        ctx.label_to_id.insert(label, id);
+        ctx.anchors.insert(label);
+        if let Some(record) = ctx.records.get_mut(&id) {
+            record.label.get_or_insert(label);
+        }
+    }
+}
+
+/// Make every node's label unique across the CND (cnd-sdk spec §2): templates
+/// write one label on many elements to style them, and Typst only refuses the
+/// references that name it.
+///
+/// As for footnotes (see `pools::numbered_label`), the first node in document
+/// order keeps the label and each later one, or one that a bibliography entry
+/// has, takes it with `~n` appended, so
+/// that a link that leads to one of them by its location names that one.
+///
+/// Call before the edges go on the texts.
+pub fn disambiguate_node_labels(ctx: &mut ConvertContext) {
+    let mut taken: rustc_hash::FxHashSet<String> =
+        ctx.bibliography.iter().map(|entry| entry.label.clone()).collect();
+    let entries = taken.clone();
+    ctx.walk_all(&mut |node| taken.extend(node.base().label.clone()));
+    let mut shown: rustc_hash::FxHashMap<String, usize> =
+        rustc_hash::FxHashMap::default();
+    let mut visit = |node: &mut CndNode| {
+        let Some(label) = &mut node.base_mut().label else { return };
+        let count = shown.entry(label.clone()).or_insert(0);
+        *count += 1;
+        if *count > 1 || entries.contains(label.as_str()) {
+            *label = numbered_label(label, count, &mut taken);
+        }
+    };
+    crate::model::walk_mut(&mut ctx.roots, &mut visit);
+    for note in &mut ctx.footnotes {
+        crate::model::walk_mut(&mut note.children, &mut visit);
     }
 }

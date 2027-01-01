@@ -41,10 +41,8 @@ use crate::layout::{Abs, Axes, Length, Region, Size};
 /// #thing[Welcome]
 /// ```
 ///
-/// The measure function returns a dictionary with the entries `width`, `height`,
-/// and `baseline`, all of type @length. The `baseline` entry is the vertical
-/// position of the content's baseline relative to its top edge, with positive
-/// values extending downwards.
+/// The measure function returns a dictionary with the entries `width` and
+/// `height`, both of type @length.
 #[func(contextual, since = "forever")]
 pub fn measure(
     engine: &mut Engine,
@@ -103,9 +101,5 @@ pub fn measure(
         pod,
     )?;
     let Size { x, y } = frame.size();
-    Ok(dict! {
-        "width" => x,
-        "height" => y,
-        "baseline" => frame.baseline(),
-    })
+    Ok(dict! { "width" => x, "height" => y })
 }

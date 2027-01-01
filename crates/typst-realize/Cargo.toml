@@ -21,7 +21,7 @@ typst-timing = { workspace = true }
 typst-utils = { workspace = true, features = ["full"] }
 arrayvec = { workspace = true }
 bumpalo = { workspace = true }
-codex = { workspace = true }
+codex-spaces = { workspace = true }
 comemo = { workspace = true }
 ecow = { workspace = true }
 regex = { workspace = true }

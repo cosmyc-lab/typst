@@ -445,6 +445,15 @@ dependencies = [
 [[package]]
 name = "codex"
 version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0732ab1a27b4ea05e6f9f60a5122c9924dd5123defde0d8e907f58cf643d40e6"
+dependencies = [
+ "chinese-number",
+]
+
+[[package]]
+name = "codex"
+version = "0.3.0"
 source = "git+https://github.com/typst/codex?rev=2e43ab9#2e43ab90079cf9f9fa670d421c8c38233143b376"
 dependencies = [
  "chinese-number",
@@ -3401,10 +3410,11 @@ name = "typst-cnd"
 version = "0.1.0"
 dependencies = [
  "clap",
- "codex",
+ "codex 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "comemo",
  "ecow",
  "hex",
+ "libm",
  "rustc-hash",
  "serde",
  "serde_json",
@@ -3422,6 +3432,8 @@ dependencies = [
  "typst-timing",
  "typst-utils",
  "unicode-math-class",
+ "unicode-normalization",
+ "usvg",
  "uuid",
 ]
 
@@ -3607,7 +3619,7 @@ version = "0.15.1"
 dependencies = [
  "az",
  "bumpalo",
- "codex",
+ "codex 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "comemo",
  "ecow",
  "either",
@@ -3644,7 +3656,7 @@ dependencies = [
  "bitflags 2.11.1",
  "bumpalo",
  "ciborium",
- "codex",
+ "codex 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "comemo",
  "csv",
  "ecow",
@@ -3718,7 +3730,7 @@ version = "0.15.1"
 dependencies = [
  "az",
  "bytemuck",
- "codex",
+ "codex 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "comemo",
  "ecow",
  "flate2",
@@ -3745,7 +3757,7 @@ version = "0.15.1"
 dependencies = [
  "arrayvec",
  "bumpalo",
- "codex",
+ "codex 0.3.0 (git+https://github.com/typst/codex?rev=2e43ab9)",
  "comemo",
  "ecow",
  "regex",

@@ -1,14 +1,14 @@
 mod common;
 
 use common::{
-    NodeStats, all_list_item_texts, all_nodes, all_nodes_full, all_texts,
+    NodeStats, admonitions, all_list_item_texts, all_nodes, all_nodes_full, all_texts,
     assert_cnd_contract, assert_pool_refs_resolve, assert_refs_resolve,
     assert_tag_sequence, cite_pairs, cnd_for_example, codepoint_slice, compile_example,
     example_cnds, example_path, figure_by_label, find_by_label, find_lists,
     find_paragraph, first_paragraph, footnote_pairs, footnote_text, incoming_count,
-    node_type, node_types, occurrences, paragraph_texts_in_order, paragraph_values,
-    ref_pairs, span_slices, table_stats, tags_under_heading, value, walk_nodes,
-    word_counts,
+    item_text, node_type, node_types, occurrences, paragraph_texts_in_order,
+    paragraph_values, ref_pairs, span_slices, table_stats, tags_under_heading, value,
+    walk_nodes, word_counts,
 };
 use typst_cnd::{CndNode, cnd_to_json};
 
@@ -617,6 +617,14 @@ fn inline_box_bodies_are_emitted_once_whatever_their_origin() {
         counts.get("RF2").copied().unwrap_or(0) >= 1,
         "a box written in another file holding a reference is never lost"
     );
+    // The paragraphs of a card that a package lays out are its own, and the
+    // line that holds nothing but its box is none.
+    let of_card: Vec<&String> = paragraphs.iter().filter(|p| p.contains("CD")).collect();
+    assert_eq!(of_card, ["CD1 pay the bill", "CD2 high"]);
+    // A number whose parts are boxed to align it is read once, whole, also
+    // when it has no decimals.
+    let start = paragraphs.iter().position(|p| p.starts_with("7155")).unwrap();
+    assert_eq!(paragraphs[start..], ["7155.85± 0.02", "7122± 1", "7199"]);
 }
 
 #[test]
@@ -1443,4 +1451,26 @@ fn a_float_drawn_before_its_place_is_on_the_page_it_is_drawn_on() {
         .iter()
         .find(|node| matches!(node, CndNode::Heading(h) if h.text.value == "Closing"));
     assert_eq!(closing.map(|node| node.base().location.page), Some(2));
+}
+
+#[test]
+fn what_a_context_returns_in_an_inline_box_is_kept_once() {
+    // `box(context ..)` and `box(layout(..))` lay their body out late: the
+    // paragraph around them has no text for it when it is collected.
+    let cnd = cnd_for_example("boxed_context.typ");
+    for n in 1..=11 {
+        let needle = format!("BC{n} ");
+        assert_eq!(occurrences(&cnd, &needle), 1, "{needle:?} is kept once");
+    }
+    let texts = paragraph_values(&cnd.nodes);
+    assert!(texts.contains(&"BC1 before in the line after."), "{texts:?}");
+    assert!(texts.contains(&"Then BC2 from a helper here."), "{texts:?}");
+    // The box is all its paragraph holds: its two paragraphs are two.
+    assert!(texts.contains(&"BC4 one.") && texts.contains(&"BC5 two."), "{texts:?}");
+    assert_eq!(admonitions(&cnd.nodes).len(), 1);
+    let items: Vec<&str> = find_lists(&cnd.nodes)
+        .into_iter()
+        .flat_map(|list| list.items.iter().map(item_text))
+        .collect();
+    assert!(items.contains(&"BC7 item") && items.contains(&"BC8 item"), "{items:?}");
 }

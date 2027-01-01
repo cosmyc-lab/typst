@@ -1,6 +1,7 @@
 //! Typst's CND exporter.
 
 mod document;
+mod drawn;
 mod emit;
 mod location;
 mod metadata;
@@ -9,8 +10,9 @@ mod rich_text;
 pub mod world;
 
 pub use self::document::{
-    CndDocument, cnd_document, cnd_from_document, cnd_to_json, compile,
+    CndDocument, cnd_document, cnd_from_document, cnd_to_json, compile, compile_last,
 };
+pub use self::drawn::{drawing_pages, header_pages};
 pub use self::model::{
     AdmonitionNode, BibEntry, CND_VERSION, Cell, CiteRef, Cnd, CndNode, CodeNode,
     DocMetadata, FigureNode, Footnote, FootnoteRef, HeadingNode, ImageNode, LayoutNode,

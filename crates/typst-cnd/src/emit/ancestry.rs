@@ -29,14 +29,13 @@
 //!   the cell's resolved `x` and `y`. A header or footer that repeats on
 //!   each page is tagged again, with new locations: only the first copy of
 //!   each position is the cell's slot, so the repeated copies' content has
-//!   no owner and is dropped. A row laid out across several pages (a cell
-//!   too tall for one) is drawn differently: each cell's tags open and close
-//!   with nothing between them, and the cell's content follows them, laid
-//!   out in the table itself, on every page the row spans. That content
-//!   belongs to the row's cell whose column it is drawn in. Only a body
-//!   row counts: a repeated copy of a header or footer cell, or the first
-//!   copy of a footer cell, drawn between two pages of the row, is never
-//!   taken for it even when it holds nothing;
+//!   no owner and is dropped. A cell laid out across several pages is drawn
+//!   differently: its tags open and close with nothing between them, and its
+//!   content follows, in one frame a page, whose logical parent is the cell.
+//!   The cells of the row are drawn side by side on each page, so what one
+//!   leaves open there — a list, a table of its own — is open in the next
+//!   frame of that cell and not in its neighbours: it is kept apart, as for
+//!   a note (see [`OpenStacks`]);
 //! - a block quote, a figure, a footnote entry: the element's own tag. An
 //!   inline quote opens no slot: it is text of the paragraph around it. A
 //!   footnote entry is printed at the bottom of the page; its number is a
@@ -45,7 +44,7 @@
 //!   whose logical parent is the footnote; a note too long for its page
 //!   continues in another such frame on the next page. What is open in a
 //!   note's frames is the note's own, kept across pages apart from the
-//!   flow (see [`NoteStacks`]);
+//!   flow (see [`OpenStacks`]);
 //! - an admonition's body: no element. The authoring package brackets it
 //!   between two `metadata` markers (see `emit::admonition`), whose tags
 //!   open and close back to back, so the slot is a *bracket*: it opens at
@@ -64,22 +63,30 @@ use ecow::EcoString;
 use rustc_hash::{FxHashMap, FxHashSet};
 use typst_library::engine::Engine;
 use typst_library::foundations::{
-    Content, NativeElement, SequenceElem, Smart, StyleChain,
+    Content, ContextElem, NativeElement, SequenceElem, StyleChain,
 };
-use typst_library::introspection::{Introspector, Location, Tag};
-use typst_library::layout::{Frame, FrameItem, GridCell, GridElem, GroupItem, PlaceElem};
+use typst_library::introspection::{Introspector, Location, Tag, TagElem};
+use typst_library::layout::{
+    AlignElem, BlockElem, BoxElem, Frame, FrameItem, GridCell, GridElem, GroupItem,
+    HideElem, LayoutElem, PlaceElem, StackElem,
+};
 use typst_library::math::EquationElem;
 use typst_library::model::{
-    ArtifactElem, BibliographyElem, EnumElem, FigureCaption, FigureElem, FootnoteEntry,
-    HeadingElem, ListElem, OutlineElem, ParElem, ParbreakElem, PdfMarkerTag,
-    PdfMarkerTagKind, QuoteElem, TableCell, TableCellKind, TableElem, TermsElem,
+    ArtifactElem, ArtifactKind, BibliographyElem, EnumElem, EnumItem, FigureCaption,
+    FigureElem, FootnoteElem, FootnoteEntry, HeadingElem, LinkElem, ListElem, ListItem,
+    ListMarker, OutlineElem, ParElem, ParbreakElem, PdfMarkerTag, PdfMarkerTagKind,
+    QuoteElem, TableCell, TableElem, TermItem, TermsElem,
 };
 use typst_library::text::{Locale, RawElem};
 use typst_library::visualize::ImageElem;
 use typst_syntax::{FileId, Span};
 
+use crate::emit::drawing::Extent;
+use crate::emit::extract::LinkDest;
+use crate::emit::parts::Parts;
+use crate::emit::shown_output::Listing;
 use crate::emit::shown_quotes::ShownQuotes;
-use crate::emit::{admonition, extract};
+use crate::emit::{admonition, children, extract, realized, restyled, shown_output};
 
 /// The body of a container, which holds the nodes laid out in it. Each is
 /// keyed by the location of the tag that opens it (see the module docs).
@@ -173,6 +180,11 @@ impl SlotKey {
 /// Which of a laid-out element's ancestors matter to the emit pipeline.
 #[derive(Debug, Default)]
 pub struct Ancestry {
+    /// Every located element laid out, in layout order, for
+    /// [`Ancestry::named_by`].
+    laid_out: Vec<LaidOut>,
+    /// The elements that carry a label, by location.
+    labelled: FxHashMap<Location, Labelled>,
     /// What the page shows for each smart quote, see [`ShownQuotes`].
     shown_quotes: ShownQuotes,
     /// Paragraphs that are part of an enclosing paragraph's own content,
@@ -183,6 +195,9 @@ pub struct Ancestry {
     /// The covered paragraphs that are an inline `box`'s body itself (see
     /// [`Ancestry::is_box_body`]).
     box_bodies: FxHashSet<Location>,
+    /// For such a body made by a `context` or `layout` block, that block
+    /// (see [`Ancestry::box_maker`]).
+    box_makers: FxHashMap<Location, (Location, Span)>,
     /// For each paragraph laid out while block quotes' tags are open, those
     /// quotes, innermost first (see [`Ancestry::quotes_around`]).
     quotes_around: FxHashMap<Location, Vec<Location>>,
@@ -190,22 +205,47 @@ pub struct Ancestry {
     /// footers, page decorations), which Typst's accessibility model already
     /// marks as "not document content".
     in_artifact: FxHashSet<Location>,
+    /// The headings written in the text, printed there or not. One that a
+    /// page's header prints again is still the title of what follows (see
+    /// [`Ancestry::keep_written_headings`]).
+    written_headings: FxHashSet<Location>,
+    /// The notes whose marks are drawn, in frame order (see
+    /// [`Ancestry::drawn_notes`]).
+    drawn_notes: Vec<Content>,
+    /// The paragraphs of the pages' headers, footers, backgrounds and
+    /// foregrounds (see `page_content`).
+    margin_pars: FxHashMap<Location, MarginPar>,
     /// Each element's innermost slot, see [`Ancestry::slot_of`].
     slots: FxHashMap<Location, SlotKey>,
     /// Each list's, enum's or term list's item slots, in order.
     item_slots: FxHashMap<Location, Vec<SlotKey>>,
     /// Each table's or grid's cell slots, by the cell's `(x, y)` position.
     cell_slots: FxHashMap<Location, FxHashMap<(usize, usize), SlotKey>>,
-    /// While walking: each table's or grid's last row whose cells' tags
-    /// closed with nothing between them — a row laid out across pages —
-    /// with those cells and their locations (see [`innermost_slot`]).
-    fragment_cells: FxHashMap<Location, (usize, Vec<(SlotKey, Location)>)>,
-    /// Elements laid out in such a row, with the row's cells: which one
-    /// holds each is settled by position once the walk is done.
-    pending_fragments: Vec<(Location, Vec<(SlotKey, Location)>)>,
+    /// While walking: each cell whose tags closed with nothing between them,
+    /// itself first, with what is open in its frames (see [`OpenStacks`]).
+    cell_stacks: OpenStacks,
     /// Elements laid out inside something that already carries their text,
     /// see [`Ancestry::is_absorbed`].
     absorbed: FxHashSet<Location>,
+    /// The figures with a caption that stand in a box of a line, each with
+    /// its paragraph (see [`Ancestry::free_boxed_figures`]).
+    figures_in_par: Vec<(Location, Location)>,
+    /// See [`Ancestry::remade`].
+    remade: FxHashMap<Location, Location>,
+    /// The equations a show rule makes again, outermost first, each with the
+    /// new one.
+    remade_equations: Vec<(Location, Location)>,
+    /// The figures a show rule makes again, each with the new one.
+    remade_figures: Vec<(Location, Location)>,
+    /// See [`Ancestry::is_freed`].
+    freed_figures: FxHashSet<Span>,
+    /// See [`Ancestry::link_around`].
+    links_around: FxHashMap<Location, LinkDest>,
+    /// See [`Ancestry::is_listing_line`].
+    listing_lines: FxHashSet<Location>,
+    /// The paragraphs a heading ends in without having started there, with
+    /// that heading: see [`Ancestry::closed_heading`].
+    closed_headings: FxHashMap<Location, Location>,
     /// Every grid, in layout order (see [`Ancestry::grids`]).
     grids: Vec<(Location, Content)>,
     /// The locations in `grids`.
@@ -215,6 +255,22 @@ pub struct Ancestry {
     /// The figures whose body has an element laid out in it that may become
     /// a node (see [`Ancestry::is_drawing`]).
     figures_with_nodes: FxHashSet<Location>,
+    /// The figures whose body has such an element other than a paragraph, a
+    /// grid or an equation: a list, a table, an image. Their body is never
+    /// read as a drawing for the texts it shows.
+    figures_with_blocks: FxHashSet<Location>,
+    /// The figures whose body has an image: one made of shapes and texts (an
+    /// SVG) is described by what is read off it, and stays an image.
+    figures_with_images: FxHashSet<Location>,
+    /// Whether the walk is in a chart its package said all of.
+    quiet: super::drawing::Quiet,
+    /// See [`Ancestry::drawn_tables`].
+    drawn_tables: super::drawn_table::DrawnTables,
+    /// Whether the source of the image to come was understood.
+    is_image_said: bool,
+    /// The figures that hold others with a caption: a panel of subfigures,
+    /// each read on its own.
+    panels: FxHashSet<Location>,
     /// The figures whose body has such an element inside a `place` that
     /// does not float, written in the body: a positioned drawing.
     figures_with_placed_nodes: FxHashSet<Location>,
@@ -226,8 +282,8 @@ pub struct Ancestry {
     grids_in_figures: FxHashMap<Location, (Location, bool)>,
     /// The footnotes that have a printed entry, by the footnote's location.
     printed_notes: FxHashSet<Location>,
-    /// What is open in each note's frames (see [`NoteStacks`]).
-    note_stacks: NoteStacks,
+    /// What is open in each note's frames (see [`OpenStacks`]).
+    note_stacks: OpenStacks,
     /// For each element made of text (see [`is_text_node`]), the locales
     /// its glyphs are set in, with how many glyphs each, in the order met.
     locales: FxHashMap<Location, Vec<(Locale, usize)>>,
@@ -243,6 +299,11 @@ pub struct Ancestry {
     /// the figure, an admonition's printed title by its start marker (see
     /// [`Ancestry::label_pars`]).
     label_pars: FxHashMap<Location, Vec<Location>>,
+    /// The covered paragraphs a caption is laid out in, in layout order, by the
+    /// figure that owns it: the caption of a figure in a box is its own once
+    /// the line of the box is known to be a shell (see
+    /// [`Ancestry::open_shell`]).
+    covered_labels: FxHashMap<Location, Vec<Location>>,
     /// Where each term is laid out, by its description's slot: the
     /// paragraph that opens the description, and the term's own tag in it
     /// (see [`Ancestry::term_text`]).
@@ -264,18 +325,118 @@ pub struct Ancestry {
     /// The headings the outline or the bibliography prints as its title
     /// (see [`Ancestry::is_generated_title`]).
     generated_titles: FxHashSet<Location>,
+    /// What each drawing says (see [`Ancestry::drawing_text`]).
+    drawing_texts: FxHashMap<Location, EcoString>,
+    /// The same as nodes (see [`Ancestry::structured`]).
+    structured: FxHashMap<Location, super::drawing::Structured>,
+    /// The drawings outside any figure (see [`Ancestry::loose_drawings`]).
+    loose_drawings: Vec<super::drawing::Loose>,
+    /// The elements whose text is such a drawing's.
+    in_loose_drawing: FxHashSet<Location>,
+    /// Where the text of each cell starts, see [`Ancestry::cell_start`].
+    cell_starts: FxHashMap<Location, f64>,
+    /// See [`Ancestry::is_shell`].
+    shells: FxHashSet<Location>,
+    /// The paragraphs that are one if the paragraph covering them is, with
+    /// what their boxes hold.
+    boxed_shells: FxHashMap<Location, Vec<Boxed>>,
+    /// See [`Ancestry::restyled_around`].
+    restyled_around: FxHashMap<Location, Vec<Location>>,
+    /// The lists and tables whose tags a paragraph holds.
+    in_par: FxHashSet<Location>,
+    /// The page being walked, from 0.
+    page: usize,
+}
+
+/// Where a located element is laid out.
+#[derive(Debug, Clone, Copy)]
+struct LaidOut {
+    location: Location,
+    page: usize,
+    /// The innermost body around it: an item's, a cell's, a note's…
+    slot: Option<SlotKey>,
+    in_note: bool,
+}
+
+/// An element that carries a label.
+#[derive(Debug)]
+struct Labelled {
+    at: LaidOut,
+    /// What is open around it, innermost first, and how many of these are in
+    /// the same body as it.
+    around: Vec<Location>,
+    near: usize,
+    /// The paragraph open when it starts and over before it ends: the first
+    /// one in it, when it starts on a line that something else began.
+    first_par: Option<Location>,
+    /// Whether it is an item of a list, which Typst places after the list.
+    is_item: bool,
+    /// The place in [`Ancestry::laid_out`] of the first element in it, and of
+    /// the first one after it, once it is over.
+    start: usize,
+    end: Option<usize>,
 }
 
 impl Ancestry {
+    /// What the label on the element at `location` may name when the element
+    /// is no node itself, best first: what is laid out in it (`#[…] <a>` around
+    /// blocks), what it is laid out in (words of a paragraph), then, for an
+    /// empty anchor, what comes next in the same body, or before.
+    ///
+    /// `node` gives the node of a location, and the first one it gives is it.
+    pub fn named_by<T>(
+        &self,
+        location: Location,
+        node: impl Fn(Location) -> Option<T>,
+    ) -> Option<T> {
+        let labelled = self.labelled.get(&location)?;
+        let at = labelled.at;
+        let end = labelled.end.unwrap_or(self.laid_out.len());
+        let (near, far) = labelled.around.split_at(labelled.near);
+        let inside = &self.laid_out[labelled.start..end];
+
+        let first = |found: &[Location]| found.iter().find_map(|it| node(*it));
+        let after = |is_fit: &dyn Fn(&LaidOut) -> bool| {
+            let mut rest = self.laid_out[end..].iter().filter(|it| is_fit(it));
+            rest.find_map(|it| node(it.location))
+        };
+        let before = |is_fit: &dyn Fn(&LaidOut) -> bool| {
+            let past = self.laid_out[..labelled.start - 1].iter().rev();
+            past.filter(|it| is_fit(it)).find_map(|it| node(it.location))
+        };
+        let beside = |other: &LaidOut| other.slot == at.slot;
+        let on_page = |other: &LaidOut| beside(other) && other.page == at.page;
+        // A page draws its notes after its text: they do not come next.
+        let in_text = |other: &LaidOut| !other.in_note;
+
+        labelled
+            .first_par
+            .and_then(&node)
+            .or_else(|| inside.iter().find_map(|it| node(it.location)))
+            .or_else(|| first(near))
+            .or_else(|| labelled.is_item.then(|| before(&beside)).flatten())
+            .or_else(|| after(&on_page))
+            .or_else(|| before(&on_page))
+            .or_else(|| after(&beside))
+            .or_else(|| before(&beside))
+            .or_else(|| first(far))
+            .or_else(|| after(&in_text))
+            .or_else(|| before(&in_text))
+    }
+
     /// Reconstruct ancestry from a laid-out document's frames.
     #[typst_macros::time(name = "cnd ancestry")]
-    pub fn from_document(paged: &typst_layout::PagedDocument, engine: &Engine) -> Self {
+    pub fn from_document(
+        paged: &typst_layout::PagedDocument,
+        engine: &mut Engine,
+    ) -> Self {
         let mut ancestry = Self::default();
         let mut found = Vec::new();
         // Tags stay open across pages, as in `walk`.
         let mut open = Vec::new();
+        let mut parts = Parts::default();
         for page in paged.pages() {
-            floats(&page.frame, engine, &mut open, &mut found);
+            floats(&page.frame, engine, &mut open, &mut parts, &mut found);
         }
         let floats = Floats::new(found);
         let places = FloatPlaces::of(paged);
@@ -288,7 +449,8 @@ impl Ancestry {
             }
         }
         let mut stack: Vec<Open> = Vec::new();
-        for page in paged.pages() {
+        for (index, page) in paged.pages().iter().enumerate() {
+            ancestry.page = index;
             walk(
                 &page.frame,
                 engine,
@@ -299,9 +461,235 @@ impl Ancestry {
                 &mut ancestry,
             );
         }
-        ancestry.settle_fragments(paged.introspector().as_ref());
+        if !ancestry.cell_slots.is_empty() {
+            ancestry.cell_starts = super::program::cell_starts(&frames);
+        }
+        ancestry.keep_written_headings();
         ancestry.settle_brackets();
+        ancestry.free_boxed_figures();
+        ancestry.settle_remade_equations();
+        ancestry.settle_remade_figures();
+        let authored = super::drawing::Authored::of(paged, engine);
+        let mut owned = authored.owned();
+        let extent = |figure| {
+            if ancestry.is_image(figure) {
+                Some(Extent::Images)
+            } else {
+                (ancestry.is_drawing(figure) || ancestry.may_be_drawing(figure))
+                    .then_some(Extent::All)
+            }
+        };
+        let [figures, images] = super::drawing::read_all(paged, extent, &owned);
+        #[expect(clippy::iter_over_hash_type, reason = "kept by image, in no order")]
+        for (image, reading) in images {
+            if owned.remove(&image).is_some() {
+                ancestry.structured.insert(image, reading.structured);
+            }
+            ancestry.drawing_texts.insert(image, reading.text);
+        }
+        let mut loose = super::drawing::read_loose(paged, is_node_kind, &authored);
+        #[expect(clippy::iter_over_hash_type, reason = "kept by figure, in no order")]
+        for (figure, reading) in figures {
+            // A theorem with a diagram in it is a text: the diagram is a node
+            // of its own among its paragraphs.
+            let held = loose.iter().filter(|drawing| drawing.figure == Some(figure));
+            let drawn: Vec<usize> =
+                held.map(|drawing| words(&drawing.reading.text).count()).collect();
+            if !drawn.is_empty()
+                && words(&reading.text).count() >= drawn.iter().sum::<usize>() + 5
+            {
+                ancestry.figures_with_placed_nodes.remove(&figure);
+                continue;
+            }
+            let is_authored = owned.contains_key(&figure);
+            if ancestry.is_image(figure) {
+                if is_authored {
+                    ancestry.structured.insert(figure, reading.structured);
+                }
+                ancestry.drawing_texts.insert(figure, reading.text);
+                continue;
+            }
+            // Texts in boxes that links or axes tie together are one
+            // drawing: apart, as paragraphs, they say less than it does.
+            if !ancestry.is_drawing(figure) {
+                let is_prose = reading.is_prose && reading.tied.is_none();
+                let is_text = !reading.understood
+                    || is_prose
+                    || reading.is_mostly_text()
+                    || reading.is_of_cards();
+                if is_text && !is_authored {
+                    continue;
+                }
+                ancestry.figures_with_placed_nodes.insert(figure);
+            }
+            ancestry.structured.insert(figure, reading.structured);
+            ancestry.drawing_texts.insert(figure, reading.text);
+        }
+        loose.retain(|drawing| {
+            drawing.figure.is_none_or(|figure| !ancestry.is_drawing(figure))
+        });
+        // A figure of texts or tables stays one, next to what its author says
+        // of it.
+        #[expect(clippy::iter_over_hash_type, reason = "kept by figure, in no order")]
+        for (figure, said) in owned {
+            if loose.iter().any(|drawing| drawing.figure == Some(figure)) {
+                continue;
+            }
+            ancestry.structured.entry(figure).or_insert_with(|| {
+                let mut structured = super::drawing::Structured::default();
+                for told in said {
+                    structured.add(told.body, told.beside);
+                }
+                structured
+            });
+        }
+        ancestry.in_loose_drawing =
+            loose.iter().flat_map(|drawing| &drawing.inner).copied().collect();
+        ancestry.loose_drawings = loose;
         ancestry
+    }
+
+    /// The drawings a package lays out outside any figure, in layout order.
+    pub fn loose_drawings(&self) -> &[super::drawing::Loose] {
+        &self.loose_drawings
+    }
+
+    /// The element whose end closes the drawing at `location`.
+    pub fn drawing_end(&self, location: Location) -> Location {
+        let mut loose = self.loose_drawings.iter();
+        loose
+            .find(|drawing| drawing.location == location)
+            .map_or(location, |drawing| drawing.end)
+    }
+
+    /// Whether the text of the element at `location` is that of a drawing
+    /// outside any figure.
+    pub fn in_loose_drawing(&self, location: Location) -> bool {
+        self.in_loose_drawing.contains(&location)
+    }
+
+    /// Whether the paragraph at `location` is only the line that boxed
+    /// blocks stand on: `#box(table(..))` alone, or two boxes side by side
+    /// that hold lists. It has no word of its own, and what is in the boxes
+    /// is a node as it would be out of them. Next to words, a boxed table is
+    /// text of their paragraph.
+    ///
+    /// So is one that a show rule makes again, with its number before it: the
+    /// new paragraph, laid out in it, is the node.
+    pub fn is_shell(&self, location: Location) -> bool {
+        self.shells.contains(&location)
+    }
+
+    /// Free the blocks and paragraphs that the paragraph `par` covers, once
+    /// it is known to be a shell (see [`Ancestry::is_shell`]).
+    fn open_shell(&mut self, par: Location, boxed: &[Boxed]) {
+        self.shells.insert(par);
+        for inner in boxed {
+            if self.covered_by_par.get(&inner.location) != Some(&par) {
+                continue;
+            }
+            self.covered_by_par.remove(&inner.location);
+            self.box_bodies.remove(&inner.location);
+            self.box_makers.remove(&inner.location);
+            if let Some(owner) = inner.label_of {
+                self.label_pars.entry(owner).or_default().push(inner.location);
+            }
+            if let Some(boxed) = self.boxed_shells.remove(&inner.location) {
+                self.open_shell(inner.location, &boxed);
+            }
+            if let Some((figure, placed)) = inner.figure {
+                if inner.is_block && !inner.is_grid {
+                    self.figures_with_blocks.insert(figure);
+                }
+                self.note_figure_node(figure, placed);
+            }
+        }
+    }
+
+    /// The lists and tables the element at `location` is laid out in without
+    /// being in one of their items or cells, innermost first: a show rule
+    /// lays them out its own way (see [`crate::emit::restyled`]).
+    pub fn restyled_around(&self, location: Location) -> &[Location] {
+        self.restyled_around.get(&location).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether what is laid out now is in a cell or an item of a table or list
+    /// that the paragraph `parent` lays out but does not cover: the one a show
+    /// rule boxes (`show table: box`) is a node, and its text is in it.
+    ///
+    /// The tags of a table may also be around the paragraph (`show table: it =>
+    /// align(center, box(it))`). Those of a list are always around the
+    /// paragraph of a tight item, which covers the boxes in it.
+    fn is_in_free_block(&self, stack: &[Open], parent: Location) -> bool {
+        let Some(index) = stack.iter().rposition(|open| open.location == parent) else {
+            return false;
+        };
+        // The margin of a page comes between the words of a paragraph that goes
+        // on to the next, and is no part of it.
+        let is_apart = |open: &Open| open.is_margin || open.is_artifact;
+        if stack[index + 1..].iter().any(is_apart) {
+            return false;
+        }
+        (index + 1..stack.len()).any(|part| {
+            let owner = match stack[part].slot {
+                Some(SlotKey::Cell(_)) => {
+                    stack[..part].iter().rev().find(|open| open.owns_cells)
+                }
+                Some(SlotKey::Item(_)) => {
+                    stack[index..part].iter().rev().find(|open| open.owns_items)
+                }
+                _ => None,
+            };
+            owner.is_some_and(|owner| {
+                owner.may_be_restyled
+                    && !self.covered_by_par.contains_key(&owner.location)
+            })
+        })
+    }
+
+    /// Whether the list or table at `location` is laid out in a paragraph.
+    pub fn is_in_par(&self, location: Location) -> bool {
+        self.in_par.contains(&location)
+    }
+
+    /// Whether the figure at `figure`, which is not a drawing by the nodes
+    /// laid out in it, holds nothing but texts: it is one when its shapes
+    /// tie them together.
+    fn may_be_drawing(&self, figure: Location) -> bool {
+        self.figures_with_nodes.contains(&figure)
+            && !self.panels.contains(&figure)
+            && !self.figures_with_blocks.contains(&figure)
+            && !self.figures_with_images.contains(&figure)
+            && !self.figures_with_artifacts.contains(&figure)
+    }
+
+    /// Whether the figure at `figure` holds images and no other block.
+    fn is_image(&self, figure: Location) -> bool {
+        self.figures_with_images.contains(&figure)
+            && !self.is_drawing(figure)
+            && !self.figures_with_blocks.contains(&figure)
+            && !self.figures_with_artifacts.contains(&figure)
+    }
+
+    /// What the drawing in the figure at `figure` says, read off its shapes
+    /// and texts (see [`crate::emit::drawing`]).
+    pub fn drawing_text(&self, figure: Location) -> Option<&EcoString> {
+        self.drawing_texts.get(&figure)
+    }
+
+    /// The same as [`Ancestry::drawing_text`], as nodes and the words they
+    /// leave out; `None` when no reader gave a node.
+    pub fn structured(&self, figure: Location) -> Option<&super::drawing::Structured> {
+        let mut loose = self.loose_drawings.iter();
+        let found = self.structured.get(&figure).or_else(|| {
+            Some(&loose.find(|drawing| drawing.location == figure)?.reading.structured)
+        });
+        found.filter(|structured| !structured.bodies.is_empty())
+    }
+
+    /// The tables a package lays out by itself, by the marks of its adapter.
+    pub fn drawn_tables(&self) -> &super::drawn_table::DrawnTables {
+        &self.drawn_tables
     }
 
     /// The realized paragraphs the label text of the node at `owner` is laid
@@ -314,6 +702,12 @@ impl Ancestry {
     /// not the heading's.
     pub fn label_pars(&self, owner: Location) -> &[Location] {
         self.label_pars.get(&owner).map_or(&[], Vec::as_slice)
+    }
+
+    /// The paragraphs that hold a caption and are in a line of words that
+    /// renders them too: a figure in a box in a sentence.
+    pub fn covered_label_pars(&self, owner: Location) -> &[Location] {
+        self.covered_labels.get(&owner).map_or(&[], Vec::as_slice)
     }
 
     /// Where the term of the description slot at `slot` is laid out: the
@@ -401,40 +795,101 @@ impl Ancestry {
             && (!has_title || self.covered_titles.contains(&location))
     }
 
-    /// Give each element laid out in a row that spans pages the cell whose
-    /// column it is drawn in: the cell starting furthest right at or before
-    /// the element. A grid, which the introspector does not place, is
-    /// placed by its anchor (see [`Ancestry::grids`]).
-    fn settle_fragments(&mut self, introspector: &dyn Introspector) {
-        let x = |location: Location| {
-            introspector
-                .position(location)
-                .map(|position| position.as_paged_or_default().point.x)
+    /// The notes whose marks are on the pages, whether or not the introspector
+    /// knows them. One drawn twice is there twice.
+    pub fn drawn_notes(&self) -> &[Content] {
+        &self.drawn_notes
+    }
+
+    /// Keep the headings that a page's header prints by giving the heading
+    /// itself back (`query(heading).last()`): the copy shares the location of
+    /// the one written in the text, which a theme for slides leaves silent.
+    /// It is a title, whatever the margin that prints it.
+    fn keep_written_headings(&mut self) {
+        let written = std::mem::take(&mut self.written_headings);
+        self.in_artifact.retain(|location| !written.contains(location));
+    }
+
+    /// Whether the figure written at `span`, in a box of a line, is a node with
+    /// its caption and all it holds: the line then says nothing of it.
+    pub fn is_freed(&self, span: Span) -> bool {
+        self.freed_figures.contains(&span)
+    }
+
+    /// The equations and figures that a show rule makes again, with another
+    /// number or label, each with the one the page shows: that one is the node.
+    pub fn remade(&self) -> impl Iterator<Item = (Location, Location)> {
+        self.remade.iter().map(|(written, mut shown)| {
+            while let Some(again) = self.remade.get(shown) {
+                shown = again;
+            }
+            (*written, *shown)
+        })
+    }
+
+    /// The equations and figures a show rule made of another.
+    pub fn made_again(&self) -> FxHashSet<Location> {
+        self.remade.values().copied().collect()
+    }
+
+    /// Whether a show rule makes the element at `location` again.
+    pub fn is_remade(&self, location: Location) -> bool {
+        self.remade.contains_key(&location)
+    }
+
+    /// Put each equation made again where the first one is: what its rule lays
+    /// it out in is no node.
+    fn settle_remade_equations(&mut self) {
+        for (equation, again) in std::mem::take(&mut self.remade_equations) {
+            self.take_slot(equation, again);
+        }
+    }
+
+    /// Give the element at `again` the slot of the one at `location`.
+    fn take_slot(&mut self, location: Location, again: Location) {
+        match self.slots.get(&location).copied() {
+            Some(slot) => self.slots.insert(again, slot),
+            None => self.slots.remove(&again),
         };
-        for (location, cells) in std::mem::take(&mut self.pending_fragments) {
-            // A slot set after the fragment was queued is not a cell's: a
-            // tight item's paragraph belongs to its item, whatever column
-            // the item is drawn in.
-            let still_cell = self
-                .slots
-                .get(&location)
-                .is_some_and(|slot| cells.iter().any(|(cell, _)| cell == slot));
-            if !still_cell {
+    }
+
+    /// Keep one node for a figure made again, unless its rule prints more in
+    /// it than the new one.
+    fn settle_remade_figures(&mut self) {
+        for (figure, again) in std::mem::take(&mut self.remade_figures) {
+            let body = SlotKey::FigureBody(figure);
+            let is_alone = self.slots.iter().all(|(location, slot)| {
+                *slot != body || *location == again || self.is_absorbed(*location)
+            });
+            if !is_alone || self.remade.contains_key(&figure) {
                 continue;
             }
-            let Some(own) =
-                x(self.grid_anchors.get(&location).copied().unwrap_or(location))
-            else {
+            self.remade.insert(figure, again);
+            self.take_slot(figure, again);
+        }
+    }
+
+    /// Whether there is any such figure.
+    pub fn frees_figures(&self) -> bool {
+        !self.freed_figures.is_empty()
+    }
+
+    /// Put each figure that stands in a box of a line beside that line: the
+    /// list or the grid of the box that holds it is text of the paragraph,
+    /// and no node.
+    fn free_boxed_figures(&mut self) {
+        for (figure, par) in std::mem::take(&mut self.figures_in_par) {
+            let mut par = par;
+            while let Some(outer) = self.covered_by_par.get(&par) {
+                par = *outer;
+            }
+            if self.shells.contains(&par) {
                 continue;
+            }
+            match self.slots.get(&par).copied() {
+                Some(slot) => self.slots.insert(figure, slot),
+                None => self.slots.remove(&figure),
             };
-            let column = cells
-                .iter()
-                .filter_map(|(slot, cell)| Some((*slot, x(*cell)?)))
-                .filter(|(_, start)| start.to_pt() <= own.to_pt() + 0.01)
-                .max_by(|(_, a), (_, b)| a.to_pt().total_cmp(&b.to_pt()));
-            if let Some((slot, _)) = column {
-                self.slots.insert(location, slot);
-            }
         }
     }
 
@@ -453,6 +908,14 @@ impl Ancestry {
         self.box_bodies.contains(&location)
     }
 
+    /// The `context` or `layout` block that made the box body at `location`,
+    /// with its span. The paragraph covering the box holds the block as
+    /// written, before it runs: it shares no span with what the block
+    /// returned, only the block's own.
+    pub fn box_maker(&self, location: Location) -> Option<(Location, Span)> {
+        self.box_makers.get(&location).copied()
+    }
+
     /// The block quotes whose start and end tags the paragraph at `location`
     /// is laid out between, in frame order, innermost first — whatever slot
     /// the paragraph is given. A show rule that lays a quote out in a boxed
@@ -460,6 +923,22 @@ impl Ancestry {
     /// quote's body; its attribution is still laid out between its tags.
     pub fn quotes_around(&self, location: Location) -> &[Location] {
         self.quotes_around.get(&location).map_or(&[], Vec::as_slice)
+    }
+
+    /// The paragraphs drawn in the pages' margins.
+    pub fn margin_pars(&self) -> &FxHashMap<Location, MarginPar> {
+        &self.margin_pars
+    }
+
+    /// Read the paragraphs at `locations`, drawn in the pages' margins, as
+    /// the document's own.
+    pub fn admit(&mut self, locations: &[Location]) {
+        for location in locations {
+            self.in_artifact.remove(location);
+            self.absorbed.remove(location);
+            self.slots.remove(location);
+        }
+        self.margin_pars.retain(|location, _| locations.contains(location));
     }
 
     /// Whether `location` sits inside page furniture marked as a PDF artifact.
@@ -508,6 +987,12 @@ impl Ancestry {
         self.cell_slots.get(&owner)?.get(&(x, y)).copied()
     }
 
+    /// Where the text of that cell starts, in points from the page's left.
+    pub fn cell_start(&self, owner: Location, x: usize, y: usize) -> Option<f64> {
+        let slot = self.cell_slot(owner, x, y)?;
+        self.cell_starts.get(&slot.location()).copied()
+    }
+
     /// How many distinct cells of the table or grid at `owner` were laid
     /// out.
     pub fn cell_slot_count(&self, owner: Location) -> usize {
@@ -536,6 +1021,25 @@ impl Ancestry {
     /// node.
     pub fn is_absorbed(&self, location: Location) -> bool {
         self.absorbed.contains(&location) || self.is_artifact(location)
+    }
+
+    /// Where a link leads that is written around the paragraph at `location`,
+    /// not in it: around a block, a list, a grid.
+    pub fn link_around(&self, location: Location) -> Option<&LinkDest> {
+        self.links_around.get(&location)
+    }
+
+    /// Whether the figure at `location` is a line of a listing, which a
+    /// package draws as a figure to give it a label.
+    pub fn is_listing_line(&self, location: Location) -> bool {
+        self.listing_lines.contains(&location)
+    }
+
+    /// The heading that ends in the paragraph at `location`, having started
+    /// before it: a show rule prints a block, then the title in the line of
+    /// the text it titles. The rest of the paragraph is that text.
+    pub fn closed_heading(&self, location: Location) -> Option<Location> {
+        self.closed_headings.get(&location).copied()
     }
 
     /// Whether the heading at `location` is the title the outline or the
@@ -613,8 +1117,12 @@ impl Ancestry {
     /// is then its source, not the scattered pieces lifted out of it.
     ///
     /// A body holding decorative content and no node is not a drawing: its
-    /// source would carry the decoration's words.
+    /// source would carry the decoration's words. Nor is one holding figures
+    /// with captions of their own.
     pub fn is_drawing(&self, figure: Location) -> bool {
+        if self.panels.contains(&figure) {
+            return false;
+        }
         self.figures_with_placed_nodes.contains(&figure)
             || (!self.figures_with_nodes.contains(&figure)
                 && !self.figures_with_artifacts.contains(&figure))
@@ -680,7 +1188,6 @@ fn is_node_kind(inner: &Content) -> bool {
         || elem == ImageElem::ELEM
 }
 
-/// Whether `inner` owns cell slots: a table or a grid.
 /// Whether `inner` is a block raw or a block equation: a node of its own,
 /// with no slot.
 fn is_block_leaf(inner: &Content) -> bool {
@@ -692,34 +1199,10 @@ fn is_block_leaf(inner: &Content) -> bool {
         .is_some_and(|equation| equation.block.get(StyleChain::default()))
 }
 
+/// Whether `inner` owns cell slots: a table or a grid.
 fn owns_cells(inner: &Content) -> bool {
     let elem = inner.elem();
     elem == TableElem::ELEM || elem == GridElem::ELEM
-}
-
-/// The first non-gutter row of a table's or grid's footer, read from the
-/// grid the element resolved.
-fn footer_start(inner: &Content) -> Option<usize> {
-    let grid = if let Some(table) = inner.to_packed::<TableElem>() {
-        table.grid.as_ref()?
-    } else if let Some(grid) = inner.to_packed::<GridElem>() {
-        grid.grid.as_ref()?
-    } else {
-        return None;
-    };
-    let footer = grid.footer.as_ref()?;
-    // With gutters, rows and gutter rows alternate.
-    Some(if grid.has_gutter { footer.start.div_ceil(2) } else { footer.start })
-}
-
-/// Whether a table cell says it is a footer cell.
-fn is_footer_cell(inner: &Content) -> bool {
-    inner.to_packed::<TableCell>().is_some_and(|cell| {
-        matches!(
-            cell.kind.get(StyleChain::default()),
-            Smart::Custom(TableCellKind::Footer)
-        )
-    })
 }
 
 /// The resolved `(x, y)` position of a table or grid cell. The tag holds the
@@ -804,17 +1287,23 @@ impl Float {
             .is_some_and(|(inner, outer)| contains(outer, inner))
     }
 
+    /// Whether some of what `par` is made of may lie inside this float.
+    fn meets(&self, par: &OpenPar) -> bool {
+        par.range.zip(self.range).is_some_and(|(inner, outer)| {
+            inner.file == outer.file && inner.start < outer.end && outer.start < inner.end
+        })
+    }
+
     /// Whether `par` is built from some of this float's body.
     fn holds_in_body(&self, par: &OpenPar) -> bool {
-        par.content
-            .traverse(&mut |element| {
-                if self.body.contains(&element.span()) {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                }
-            })
-            .is_break()
+        children::traverse(&par.content, &mut |element| {
+            if self.body.contains(&element.span()) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
     }
 
     /// Whether `par` says nothing the float's body does not say.
@@ -835,12 +1324,17 @@ fn floats(
     frame: &Frame,
     engine: &Engine,
     open: &mut Vec<(Location, Option<SlotKey>)>,
+    parts: &mut Parts<Vec<(Location, Option<SlotKey>)>>,
     out: &mut Vec<Float>,
 ) {
     for (_, item) in frame.items() {
         match item {
-            FrameItem::Group(group) => floats(&group.frame, engine, open, out),
-            FrameItem::Tag(Tag::Start(inner, _)) => {
+            FrameItem::Group(group) => {
+                let around = parts.enter(group, open);
+                floats(&group.frame, engine, open, parts, out);
+                parts.leave(group, open, around);
+            }
+            FrameItem::Tag(tag @ Tag::Start(inner, _)) => {
                 if is_float(inner)
                     && let Some(place) = inner.to_packed::<PlaceElem>()
                 {
@@ -868,6 +1362,7 @@ fn floats(
                     }
                     None => open.push((location, SlotKey::opened_by(inner, location))),
                 }
+                parts.follow(tag, open);
             }
             // As in `walk`, pop to the matching start; a bracket is closed by
             // its end marker only.
@@ -894,9 +1389,6 @@ fn is_bracket(slot: Option<SlotKey>) -> bool {
 /// thousands of each.
 struct Floats {
     all: Vec<Float>,
-    /// Which floats' bodies hold each span (see [`body_spans`]). Usually
-    /// one; several when the same content is the body of several floats.
-    by_span: FxHashMap<Span, Vec<usize>>,
     /// The floats with a source range, per file, sorted by where it starts.
     by_start: FxHashMap<FileId, Vec<RangeEntry>>,
     /// The floats whose text has each word (a maximal run of letters and
@@ -917,16 +1409,9 @@ struct RangeEntry {
 
 impl Floats {
     fn new(all: Vec<Float>) -> Self {
-        let mut by_span: FxHashMap<Span, Vec<usize>> = FxHashMap::default();
         let mut by_start: FxHashMap<FileId, Vec<RangeEntry>> = FxHashMap::default();
         let mut by_word: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         for (index, float) in all.iter().enumerate() {
-            // Each span's list is filled in float order whatever order the
-            // set yields its spans in.
-            #[allow(clippy::iter_over_hash_type)]
-            for span in &float.body {
-                by_span.entry(*span).or_default().push(index);
-            }
             if let Some(range) = float.range {
                 by_start.entry(range.file).or_default().push(RangeEntry {
                     start: range.start,
@@ -957,12 +1442,7 @@ impl Floats {
             .enumerate()
             .filter_map(|(index, float)| Some((float.location?, index)))
             .collect();
-        Self { all, by_span, by_start, by_word, by_location }
-    }
-
-    /// The floats whose body holds the element written at `span`.
-    fn holding(&self, span: Span) -> &[usize] {
-        self.by_span.get(&span).map_or(&[], Vec::as_slice)
+        Self { all, by_start, by_word, by_location }
     }
 
     /// The floats that may hold `par` by its range or by its words (see
@@ -1030,7 +1510,7 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 fn float_range(engine: &Engine, place: &Content) -> Option<SourceRange> {
     let call = source_range(engine, place.span())?;
     let mut range = call;
-    let _ = place.traverse(&mut |element| {
+    let _ = children::traverse(place, &mut |element| {
         if let Some(found) = source_range(engine, element.span())
             && found.file == call.file
             && found.start >= call.start
@@ -1049,7 +1529,7 @@ fn float_range(engine: &Engine, place: &Content) -> Option<SourceRange> {
 /// shares none of them.
 pub(crate) fn body_spans(body: &Content) -> FxHashSet<Span> {
     let mut spans = FxHashSet::default();
-    let _ = body.traverse(&mut |element| {
+    let _ = children::traverse(body, &mut |element| {
         let span = element.span();
         if !span.is_detached() {
             spans.insert(span);
@@ -1075,7 +1555,8 @@ fn paragraphs_text(body: &Content) -> String {
         .join(" ")
 }
 
-/// What is open in each printed note's frames, by the footnote's location.
+/// What is open in the frames of each printed note, by the footnote's
+/// location, or of each cell laid out across pages, by the cell's.
 ///
 /// A note is drawn in a frame of its own at the bottom of the page, while
 /// the paragraph holding its marker — and whatever else of the flow — is
@@ -1085,37 +1566,66 @@ fn paragraphs_text(body: &Content) -> String {
 /// of their own, kept from one frame to the next: the flow's tags neither
 /// enclose the note's content nor close what the note left open, and the
 /// rest of a note continues inside its entry.
+///
+/// The cells of a row that breaks are drawn the same way, with one
+/// difference: what is open around their table encloses them too.
 #[derive(Default)]
-struct NoteStacks(FxHashMap<Location, Vec<Open>>);
+struct OpenStacks(FxHashMap<Location, Vec<Open>>);
 
-impl NoteStacks {
-    fn take(&mut self, note: Location) -> Vec<Open> {
-        self.0.remove(&note).unwrap_or_default()
+impl OpenStacks {
+    fn take(&mut self, parent: Location) -> Vec<Open> {
+        self.0.remove(&parent).unwrap_or_default()
     }
 
-    fn keep(&mut self, note: Location, stack: Vec<Open>) {
+    fn keep(&mut self, parent: Location, stack: Vec<Open>) {
         if !stack.is_empty() {
-            self.0.insert(note, stack);
+            self.0.insert(parent, stack);
         }
+    }
+
+    fn has(&self, parent: Location) -> bool {
+        self.0.contains_key(&parent)
     }
 }
 
-impl std::fmt::Debug for NoteStacks {
+impl std::fmt::Debug for OpenStacks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NoteStacks").field("open", &self.0.len()).finish()
+        f.debug_struct("OpenStacks").field("open", &self.0.len()).finish()
     }
+}
+
+/// An element that an open paragraph covers.
+#[derive(Debug, Clone)]
+struct Boxed {
+    location: Location,
+    is_block: bool,
+    is_grid: bool,
+    /// The figure it is laid out in the body of, and whether in a `place`.
+    figure: Option<(Location, bool)>,
+    /// The figure whose caption it is.
+    label_of: Option<Location>,
 }
 
 /// A tag that is currently open while walking the frames.
 struct Open {
     location: Location,
-    /// The floats whose body holds this element's own span (see
-    /// [`Floats::holding`]). Empty for the document's flow.
+    /// For a `context` or `layout` block, whose content exists only once it
+    /// has run, its span.
+    late: Option<Span>,
+    /// The float this element is drawn in the body of, if any.
     floats: Vec<usize>,
     /// What a nested paragraph is tested against for being part of this one.
     /// `None` for non-paragraphs.
     par: Option<OpenPar>,
+    /// The elements that end in this paragraph, having started before it:
+    /// their end leaves it open.
+    ends: Vec<Location>,
     is_artifact: bool,
+    /// What `hide` lays out: room on the page, and nothing to read.
+    is_hidden: bool,
+    is_heading: bool,
+    /// Whether this is a page's header, footer, background or foreground.
+    is_margin: bool,
     /// The slot this element opens, if any.
     slot: Option<SlotKey>,
     /// Whether this is an admonition's bracket (see the module docs): no
@@ -1123,8 +1633,29 @@ struct Open {
     bracket: bool,
     /// For an admonition's printed title, the admonition's start marker.
     title_of: Option<Location>,
+    /// The title it prints, for a heading.
+    title: Option<Title>,
     /// Whether a paragraph inside it is absorbed (see [`absorbs`]).
     absorbs: bool,
+    /// Where it leads, for a link.
+    link: Option<LinkDest>,
+    /// For a block of code, the listing it prints (see [`shown_output`]).
+    listing: Option<Listing>,
+    /// Whether this is what a show rule prints beside the code around it, so
+    /// that nothing in it is part of the listing.
+    is_output: bool,
+    /// Whether this is a figure with a caption.
+    is_captioned: bool,
+    /// Whether it is one that a line of text leaves to its own node (see
+    /// [`Ancestry::is_freed`]).
+    leaves_line: bool,
+    /// The formula of a block equation.
+    formula: Option<Content>,
+    /// For a figure, where its body is written.
+    figure_body: Option<Span>,
+    /// Whether this only lays the listing and the output out: its slots hold
+    /// nothing of the document.
+    lays_code_out: bool,
     /// For a label text's element — a heading, a figure's caption, an
     /// admonition's printed title — the node that owns the text (see
     /// [`Ancestry::label_pars`]).
@@ -1136,12 +1667,8 @@ struct Open {
     owns_items: bool,
     /// Whether it owns cell slots (see [`owns_cells`]).
     owns_cells: bool,
-    /// For a table or grid, the first row of its footer (see
-    /// [`footer_start`]).
-    footer_start: Option<usize>,
-    /// For a cell, whether it may hold the content of a row laid out across
-    /// pages: a body cell, the first copy at its position.
-    is_body_cell: bool,
+    /// See [`restyled::may_be_restyled`].
+    may_be_restyled: bool,
     /// Whether it is a grid, which needs an anchor (see [`Ancestry::grids`]).
     is_grid: bool,
     /// Whether it is a block that may become a node of its own, or a grid
@@ -1156,11 +1683,20 @@ struct Open {
     /// For a paragraph laid out in a figure's body, that figure: whether
     /// the paragraph routes a node is settled once its glyphs are counted.
     figure_par: Option<Location>,
-    /// For a cell, the table or grid it is a cell of, and its position.
+    /// For a cell, the table or grid it is a cell of.
     cell_owner: Option<Location>,
-    cell_position: Option<(usize, usize)>,
     /// Whether some element opened inside it.
     had_child: bool,
+    /// Whether it is a block with a place of its own in the text: a list, a
+    /// table, a grid, a heading, a block quote, code or formula.
+    stands_alone: bool,
+    /// For a paragraph, what it covers, and whether it has a glyph that is
+    /// in none of it (see [`Ancestry::is_shell`]).
+    boxed: Vec<Boxed>,
+    has_words: bool,
+    /// For a paragraph, whether what is laid out in it says all it does,
+    /// unless it has words of its own.
+    is_remade: bool,
     /// Glyph runs drawn for this paragraph inside / outside artifact-marked
     /// content. A paragraph all of whose glyphs are drawn inside an artifact
     /// is page furniture, whichever way the two tags happen to nest.
@@ -1189,6 +1725,13 @@ struct OpenPar {
     content: Content,
     /// Its normalized text, extracted at most once.
     text: OnceCell<String>,
+    /// The spans of all it holds, collected at most once.
+    spans: OnceCell<FxHashSet<Span>>,
+    /// What its boxes hold (see [`is_in_box`]), collected at most once.
+    boxes: OnceCell<BoxedLines>,
+    /// The letters and digits of its text, when boxes are all it lays out
+    /// (see [`is_in_cards`]), extracted at most once.
+    card_letters: OnceCell<Option<String>>,
     /// The floats it may be (part of) the body of, as indices into the
     /// document's floats: by its range, or by its words. This is what
     /// shelters it from the paragraph it lands in. Usually empty.
@@ -1237,9 +1780,95 @@ impl Open {
     }
 }
 
+/// What a heading prints, to tell its own paragraphs from others.
+///
+/// A heading moved to the next page with what follows it can leave its start
+/// tag at the end of the page before. The end of the table row it is in, the
+/// other cells of the row and the page's header then come before its end tag.
+struct Title {
+    /// The page it opens on.
+    page: usize,
+    numbers: String,
+    words: String,
+}
+
+impl Title {
+    fn of(inner: &Content, page: usize) -> Option<Self> {
+        let heading = inner.to_packed::<HeadingElem>()?;
+        Some(Self {
+            page,
+            numbers: heading.numbers.as_deref().unwrap_or_default().trim().into(),
+            words: normalized_text(&heading.body),
+        })
+    }
+
+    /// Whether `body` is the title, its number or a piece of it.
+    fn is_part(&self, body: &Content) -> bool {
+        let text = normalized_text(body);
+        let words = text.strip_prefix(&self.numbers).unwrap_or(&text).trim();
+        words.is_empty() || self.words.contains(words)
+    }
+}
+
 impl OpenPar {
     fn text(&self) -> &str {
         self.text.get_or_init(|| normalized_text(&self.content))
+    }
+
+    fn spans(&self) -> &FxHashSet<Span> {
+        self.spans.get_or_init(|| body_spans(&self.content))
+    }
+
+    fn boxes(&self) -> &BoxedLines {
+        self.boxes.get_or_init(|| BoxedLines::of(&self.content))
+    }
+
+    fn body(&self) -> Option<&Content> {
+        self.content.to_packed::<ParElem>().map(|par| &par.body)
+    }
+
+    fn card_letters(&self) -> Option<&str> {
+        self.card_letters
+            .get_or_init(|| {
+                extract::only_boxes(self.body()?)?;
+                Some(letters(self.text()))
+            })
+            .as_deref()
+    }
+}
+
+/// What the boxes of a paragraph hold, for those that hold the words of a
+/// line. A plot can place thousands of boxes in one paragraph, so they are
+/// gone through once, not once for each.
+struct BoxedLines {
+    /// What each box holds.
+    bodies: Vec<Content>,
+    /// The spans of all they hold.
+    spans: FxHashSet<Span>,
+    /// The words of each, extracted at most once.
+    texts: OnceCell<FxHashSet<String>>,
+}
+
+impl BoxedLines {
+    fn of(content: &Content) -> Self {
+        let mut bodies = Vec::new();
+        let mut spans = FxHashSet::default();
+        let _ = children::traverse(content, &mut |element| {
+            if let Some(boxed) = element.to_packed::<BoxElem>()
+                && let Some(body) = boxed.body.get_ref(StyleChain::default()).as_ref()
+                && is_inline(body)
+            {
+                spans.extend(body_spans(body));
+                bodies.push(body.clone());
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        Self { bodies, spans, texts: OnceCell::new() }
+    }
+
+    fn texts(&self) -> &FxHashSet<String> {
+        self.texts
+            .get_or_init(|| self.bodies.iter().map(normalized_text).collect())
     }
 }
 
@@ -1278,6 +1907,13 @@ fn is_term_label(inner: &Content) -> bool {
     inner
         .to_packed::<PdfMarkerTag>()
         .is_some_and(|marker| marker.kind == PdfMarkerTagKind::TermsItemLabel)
+}
+
+/// Whether `inner` says something even inside `hide`: a heading, which titles
+/// what follows and which slides print in their header, or a bibliography,
+/// hidden to give the citations their entries without printing them.
+fn may_stay_hidden(inner: &Content) -> bool {
+    inner.elem() == HeadingElem::ELEM || inner.elem() == BibliographyElem::ELEM
 }
 
 /// Whether `inner` becomes a node made of text alone. When every glyph such
@@ -1557,6 +2193,57 @@ impl DrawScope {
                 .is_some_and(|open| open.iter().any(|open| open.is_artifact))
     }
 }
+/// A paragraph drawn in a page's margin.
+#[derive(Debug, Clone, Copy)]
+pub struct MarginPar {
+    /// The page it is drawn on.
+    pub page: usize,
+    /// The margin itself, when the paragraph is around it: a margin of one
+    /// line.
+    pub artifact: Option<Location>,
+}
+
+impl MarginPar {
+    /// What the paragraph says, `body` being all it holds. `None` when it does
+    /// not hold the margin: a paragraph of the text, still open where the page
+    /// ends.
+    pub fn body(&self, body: &Content) -> Option<Content> {
+        match self.artifact {
+            Some(artifact) => extract::tag_range(body, artifact),
+            None => Some(body.clone()),
+        }
+    }
+}
+
+/// Whether `inner` is a page's header, footer, background or foreground.
+pub(super) fn is_margin(inner: &Content) -> bool {
+    inner.to_packed::<ArtifactElem>().is_some_and(|artifact| {
+        matches!(
+            artifact.kind.get(StyleChain::default()),
+            ArtifactKind::Header
+                | ArtifactKind::Footer
+                | ArtifactKind::Background
+                | ArtifactKind::Watermark
+        )
+    })
+}
+
+/// Whether a page's margin is the only artifact open in `stack`.
+fn in_margin(stack: &[Open]) -> bool {
+    let mut artifacts = stack.iter().filter(|open| open.is_artifact);
+    artifacts.next().is_some_and(|open| open.is_margin) && artifacts.next().is_none()
+}
+
+/// Whether a page's margin is open in `stack`, deeper than the element at
+/// `location`: the margin is drawn while that element goes on, and is no part
+/// of it.
+fn is_in_margin_after(stack: &[Open], location: Location) -> bool {
+    stack
+        .iter()
+        .rposition(|open| open.location == location)
+        .is_some_and(|index| stack[index + 1..].iter().any(|open| open.is_margin))
+}
+
 fn walk(
     frame: &Frame,
     engine: &Engine,
@@ -1573,7 +2260,7 @@ fn walk(
                 let scope = scope.enter(group, places, floats, stack.len());
                 match group.parent {
                     // A note's frame: what is open around it is the flow's,
-                    // not the note's (see `NoteStacks`).
+                    // not the note's (see `OpenStacks`).
                     Some(parent) if ancestry.printed_notes.contains(&parent.location) => {
                         let mut own = ancestry.note_stacks.take(parent.location);
                         let scope = DrawScope {
@@ -1592,6 +2279,30 @@ fn walk(
                         );
                         ancestry.note_stacks.keep(parent.location, own);
                     }
+                    // A page's part of a cell: it is in the cell and in what
+                    // is around its table, whatever a neighbour left open.
+                    Some(parent) if ancestry.cell_stacks.has(parent.location) => {
+                        let mut own = ancestry.cell_stacks.take(parent.location);
+                        let owner = own.first().and_then(|cell| cell.cell_owner);
+                        let depth = stack
+                            .iter()
+                            .rposition(|open| Some(open.location) == owner)
+                            .map_or(stack.len(), |index| index + 1);
+                        let mut rest = stack.split_off(depth);
+                        stack.append(&mut own);
+                        walk(
+                            &group.frame,
+                            engine,
+                            floats,
+                            places,
+                            scope,
+                            stack,
+                            ancestry,
+                        );
+                        let own = stack.split_off(depth.min(stack.len()));
+                        ancestry.cell_stacks.keep(parent.location, own);
+                        stack.append(&mut rest);
+                    }
                     _ => {
                         walk(
                             &group.frame,
@@ -1605,9 +2316,59 @@ fn walk(
                     }
                 }
             }
-            FrameItem::Tag(Tag::Start(inner, flags)) => {
+            FrameItem::Tag(tag @ Tag::Start(inner, flags)) => {
+                if inner.is::<FootnoteElem>() {
+                    ancestry.drawn_notes.push(inner.clone());
+                }
+                // A note that does not fit can leave the start of a list on
+                // one page and draw the list again, from its first item: it
+                // starts over, it is not in itself.
+                if let Some(index) =
+                    stack.iter().position(|open| Some(open.location) == inner.location())
+                    && index >= scope.base
+                {
+                    stack.truncate(index);
+                }
+                ancestry.quiet.follow(tag);
+                ancestry.drawn_tables.follow(tag);
+                if let Tag::Start(inner, _) = tag {
+                    ancestry.is_image_said |= super::drawing::says_image(inner);
+                }
                 let Some(location) = inner.location() else { continue };
+                let body = stack.iter().rposition(|open| open.slot.is_some());
+                let at = LaidOut {
+                    location,
+                    page: ancestry.page,
+                    slot: body.and_then(|index| stack[index].slot),
+                    in_note: stack
+                        .iter()
+                        .any(|open| matches!(open.slot, Some(SlotKey::FootnoteBody(_)))),
+                };
+                ancestry.laid_out.push(at);
+                if inner.label().is_some() {
+                    let start = ancestry.laid_out.len();
+                    ancestry.labelled.entry(location).or_insert_with(|| Labelled {
+                        at,
+                        around: stack.iter().rev().map(|open| open.location).collect(),
+                        near: stack.len() - body.map_or(0, |index| index + 1),
+                        first_par: None,
+                        is_item: inner.is::<ListItem>()
+                            || inner.is::<EnumItem>()
+                            || inner.is::<TermItem>(),
+                        start,
+                        end: None,
+                    });
+                }
                 let is_par = inner.elem() == ParElem::ELEM;
+                // A margin of one line is a paragraph around the artifact.
+                if is_margin(inner)
+                    && !scope.in_artifact(stack)
+                    && let Some(par) = stack.last().filter(|open| open.par.is_some())
+                {
+                    let margin =
+                        MarginPar { page: ancestry.page, artifact: Some(location) };
+                    ancestry.margin_pars.insert(par.location, margin);
+                }
                 if inner.elem() == HeadingElem::ELEM
                     && stack.iter().any(|open| open.prints_title)
                 {
@@ -1629,6 +2390,28 @@ fn walk(
                         }
                     }
                 }
+                if is_node_kind(inner) || restyled::is_grid(inner) {
+                    let around: Vec<Location> = stack
+                        .iter()
+                        .rev()
+                        .take_while(|open| open.slot.is_none())
+                        .filter(|open| open.may_be_restyled)
+                        .map(|open| open.location)
+                        .collect();
+                    if !around.is_empty() {
+                        ancestry.restyled_around.insert(location, around);
+                    }
+                }
+                let may_be_restyled = restyled::may_be_restyled(inner);
+                if may_be_restyled
+                    && stack
+                        .iter()
+                        .rev()
+                        .take_while(|open| open.slot.is_none())
+                        .any(|open| open.par.is_some())
+                {
+                    ancestry.in_par.insert(location);
+                }
                 let bracket = admonition::marker(inner);
                 if bracket == Some(admonition::Marker::End)
                     && let Some(start) = close_bracket(stack)
@@ -1639,8 +2422,13 @@ fn walk(
                 // `box`, whose paragraph may render all of it.
                 if bracket == Some(admonition::Marker::Start)
                     && let Some(par) = stack.get(scope.base..).and_then(|open| {
-                        open.iter().rev().find(|open| open.par.is_some())
+                        // One a `context` block returned is not in the text
+                        // of the paragraph holding the box.
+                        open.iter()
+                            .rev()
+                            .find(|open| open.par.is_some() || open.late.is_some())
                     })
+                    && par.late.is_none()
                 {
                     ancestry.admonitions_in_par.insert(location, par.location);
                 }
@@ -1650,36 +2438,18 @@ fn walk(
                     }
                     _ => SlotKey::opened_by(inner, location),
                 };
-                let mut in_floats = floats.holding(inner.span()).to_vec();
-                // An admonition marker's span is in the authoring package,
-                // the same for every call: like a layout marker, it sits
-                // where its parent does — or, first in a float's body, where
-                // nothing of the body is open yet, in that float.
-                if bracket.is_some() {
-                    in_floats = match scope.float {
-                        Some(float) if stack.len() <= scope.base => vec![float],
-                        _ => stack
-                            .get(scope.base..)
-                            .and_then(<[Open]>::last)
-                            .map(|open| open.floats.clone())
-                            .unwrap_or_default(),
-                    };
-                }
-                // A marker is made by layout, often with no span of its own:
-                // it sits wherever what made it does. An item's body sits
-                // where its list does, any other marker where its parent does.
-                if inner.is::<PdfMarkerTag>() && in_floats.is_empty() {
-                    let maker = match opens {
-                        Some(SlotKey::Item(_) | SlotKey::TermDescription(_)) => {
-                            stack.iter().rev().find(|open| open.owns_items)
-                        }
-                        _ => stack.last(),
-                    };
-                    if let Some(maker) = maker {
-                        in_floats = maker.floats.clone();
-                    }
-                }
+                // A float's body is drawn in a group of its own, away from
+                // its tags: everything in it, and nothing else, is the
+                // float's.
+                let in_floats: Vec<usize> = scope.float.into_iter().collect();
 
+                if is_par
+                    && let Some(link) = stack.iter().rev().find_map(|open| {
+                        open.link.as_ref().filter(|_| open.encloses(floats, &in_floats))
+                    })
+                {
+                    ancestry.links_around.insert(location, link.clone());
+                }
                 if is_par {
                     let quotes: Vec<Location> = stack
                         .iter()
@@ -1693,21 +2463,57 @@ fn walk(
                         ancestry.quotes_around.insert(location, quotes);
                     }
                 }
+                let ends = inner
+                    .to_packed::<ParElem>()
+                    .map(|par| extract::ended(&par.body))
+                    .unwrap_or_default();
                 let par = is_par.then(|| open_par(engine, floats, inner));
+                let covering = par
+                    .as_ref()
+                    .and_then(|par| covering_par(stack, par))
+                    .filter(|parent| !ancestry.is_in_free_block(stack, *parent));
+                // The lines that a table of its own stands on have no word.
+                if par.is_some() && covering.is_none() {
+                    for line in 0..stack.len() {
+                        if stack[line].par.is_some()
+                            && ancestry.is_in_free_block(stack, stack[line].location)
+                        {
+                            stack[line].is_remade = true;
+                        }
+                    }
+                }
+                // A show rule makes the paragraph again with more in it: its
+                // number, a mark.
                 if let Some(par) = &par
-                    && let Some(parent) = covering_par(stack, par)
+                    && covering.is_none()
+                    && let Some(outer) =
+                        stack.iter_mut().rev().find(|open| open.par.is_some())
+                    && let Some(text) = outer.par.as_ref().map(OpenPar::text)
+                    && !text.is_empty()
+                    && occurs_as_words(par.text(), text)
                 {
+                    outer.is_remade = true;
+                }
+                if let Some(parent) = covering {
                     ancestry.covered_by_par.insert(location, parent);
                     // The body of an inline `box` itself: no block (a list,
-                    // a table, a grid…) laid out in the box holds it.
+                    // a table, a grid…) laid out in the box holds it. A
+                    // heading printed in the paragraph's line is no block.
                     let in_box = stack
                         .iter()
                         .rposition(|open| open.location == parent)
                         .is_some_and(|index| {
-                            stack[index + 1..].iter().all(|open| !open.is_block)
+                            stack[index + 1..].iter().all(|open| {
+                                !open.is_block
+                                    || open.title.is_some()
+                                        && holds_tag_of(stack, parent, open.location)
+                            })
                         });
                     if in_box {
                         ancestry.box_bodies.insert(location);
+                    }
+                    if let Some(maker) = late_maker(stack, inner) {
+                        ancestry.box_makers.insert(location, maker);
                     }
                     // An admonition's printed title that an enclosing
                     // paragraph renders.
@@ -1724,7 +2530,8 @@ fn walk(
                 // quote whose own show rule boxes it (`show quote: it =>
                 // box(it.body)`) is not: the paragraph holds the quote's
                 // tags, and its text leaves the quote out (see
-                // `extract::is_excluded_scope`).
+                // `extract::is_excluded_scope`). Nor is a list whose show
+                // rule makes it words of the paragraph.
                 let is_quote = matches!(opens, Some(SlotKey::QuoteBody(_)));
                 if (owns_items(inner)
                     || owns_cells(inner)
@@ -1733,26 +2540,99 @@ fn walk(
                     && stack.iter().any(|open| open.par.is_some())
                     && let Some(parent) =
                         covering_par(stack, &open_par(engine, floats, inner))
-                    && !(is_quote && holds_tag_of(stack, parent, location))
+                    && !((is_quote || may_be_restyled)
+                        && holds_tag_of(stack, parent, location))
+                    && !ancestry.is_in_free_block(stack, parent)
                 {
                     ancestry.covered_by_par.insert(location, parent);
                 }
-                if scope.in_artifact(stack) {
+                let is_silent =
+                    !may_stay_hidden(inner) && stack.iter().any(|open| open.is_hidden);
+                if is_silent || scope.in_artifact(stack) {
                     ancestry.in_artifact.insert(location);
+                    if is_par && in_margin(stack) {
+                        let margin = MarginPar { page: ancestry.page, artifact: None };
+                        ancestry.margin_pars.insert(location, margin);
+                    }
                 }
-                let absorber = stack
-                    .iter()
-                    .rev()
-                    .find(|open| open.absorbs && open.encloses(floats, &in_floats));
-                if let Some(absorber) = absorber {
+                // A heading printed again in a margin is where it is written,
+                // whichever of the two is met first.
+                let is_copy =
+                    inner.elem() == HeadingElem::ELEM && scope.in_artifact(stack);
+                let written = is_copy.then(|| {
+                    let absorbed = ancestry.absorbed.contains(&location);
+                    (absorbed, ancestry.slots.get(&location).copied())
+                });
+                let code = around_listing(stack);
+                let is_output = code.is_some_and(|code| code.is_output(inner));
+                let lays_code_out = code.is_some() && !is_output;
+                if lays_code_out && shown_output::is_line(inner) {
+                    ancestry.listing_lines.insert(location);
+                }
+                let mut in_output = is_output;
+                let absorber = stack.iter().rev().find(|open| {
+                    let is_apart = in_output && open.listing.is_some();
+                    in_output |= open.is_output;
+                    open.absorbs
+                        && !is_apart
+                        && open.encloses(floats, &in_floats)
+                        && open.title.as_ref().is_none_or(|title| {
+                            title.page == ancestry.page
+                                || inner
+                                    .to_packed::<ParElem>()
+                                    .is_some_and(|par| title.is_part(&par.body))
+                        })
+                });
+                let closed = absorber
+                    .filter(|open| open.title.is_some())
+                    .map(|open| open.location)
+                    .filter(|heading| ends.contains(heading));
+                let mut covered_label = None;
+                if let Some(heading) = closed {
+                    ancestry.closed_headings.insert(location, heading);
+                    ancestry.label_ranges.entry(heading).or_insert((location, heading));
+                } else if let Some(absorber) = absorber
+                    && let Some(formula) = &absorber.formula
+                    && is_block_leaf(inner)
+                    && inner.to_packed::<EquationElem>().is_some_and(|again| {
+                        again.numbering.get_ref(StyleChain::default()).is_some()
+                            && (again.body == *formula
+                                || again
+                                    .body
+                                    .to_packed::<EquationElem>()
+                                    .is_some_and(|inside| inside.body == *formula))
+                    })
+                    && !ancestry.remade.contains_key(&absorber.location)
+                    && !ancestry.is_absorbed(absorber.location)
+                    && !ancestry.in_artifact.contains(&location)
+                {
+                    // A show rule prints it with a number of its own.
+                    ancestry.remade.insert(absorber.location, location);
+                    ancestry.remade_equations.push((absorber.location, location));
+                } else if let Some(absorber) = absorber {
                     ancestry.absorbed.insert(location);
                     // A paragraph of a label text, unless an enclosing
-                    // paragraph renders it (an inline `box`).
-                    if is_par
-                        && !ancestry.covered_by_par.contains_key(&location)
+                    // paragraph renders it (an inline `box`), or a block
+                    // equation between two.
+                    let is_equation =
+                        inner.elem() == EquationElem::ELEM && is_block_leaf(inner);
+                    if (is_par || is_equation)
                         && let Some(owner) = absorber.label_of
+                        // The page's header or footer, drawn before the end
+                        // of the text or printing the title again.
+                        && !scope.in_artifact(stack)
                     {
-                        ancestry.label_pars.entry(owner).or_default().push(location);
+                        if !ancestry.covered_by_par.contains_key(&location) {
+                            ancestry.label_pars.entry(owner).or_default().push(location);
+                        // A title in a box is read where its tags are.
+                        } else if !absorber.is_heading && absorber.title_of.is_none() {
+                            covered_label = Some(owner);
+                            ancestry
+                                .covered_labels
+                                .entry(owner)
+                                .or_default()
+                                .push(location);
+                        }
                     }
                 }
                 // A term opens its description's first paragraph, which holds
@@ -1767,15 +2647,77 @@ fn walk(
                 {
                     ancestry.term_texts.entry(slot).or_insert((par.location, location));
                 }
+                let is_captioned = inner.to_packed::<FigureElem>().is_some_and(|inner| {
+                    inner.caption.get_ref(StyleChain::default()).is_some()
+                });
+                if is_captioned {
+                    let outer = stack.iter().filter_map(|open| match open.slot {
+                        Some(SlotKey::FigureBody(figure))
+                            if !is_placed_in(stack, figure) =>
+                        {
+                            Some(figure)
+                        }
+                        _ => None,
+                    });
+                    ancestry.panels.extend(outer);
+                }
+                let mut leaves_line = false;
+                if let Some(figure) = inner.to_packed::<FigureElem>()
+                    && !figure.body.span().is_detached()
+                    && let Some(open) =
+                        stack.iter().rev().find(|open| open.figure_body.is_some())
+                    && open.figure_body == Some(figure.body.span())
+                {
+                    ancestry.remade_figures.push((open.location, location));
+                }
+                if shown_output::has_caption(inner)
+                    && let Some(open) = stack.iter().rev().find(|open| {
+                        // One in another figure is a part of that figure.
+                        open.par.is_some() || open.is_captioned
+                    })
+                    && let Some(par) = &open.par
+                    // A title, a term or a caption is read with all it holds;
+                    // what is printed beside a code is not of the code.
+                    && !stack
+                        .iter()
+                        .rev()
+                        .take_while(|open| !open.is_output)
+                        .any(|open| open.absorbs)
+                    && !realized::keeps_figure(&par.content, inner.span())
+                {
+                    leaves_line = true;
+                    ancestry.figures_in_par.push((location, open.location));
+                    ancestry.freed_figures.insert(inner.span());
+                }
                 let mut figure_par = None;
                 match innermost_slot(stack, floats, &in_floats, location) {
-                    Some(Found::Slot(slot)) => {
+                    Some(slot) => {
                         ancestry.slots.insert(location, slot);
+                        // Tables side by side, set in a grid, are the content
+                        // of their figure: its rules tie no texts together.
+                        if inner.elem() == TableElem::ELEM
+                            && let Some(figure) = figure_of_cells(stack)
+                            && !is_placed_in(stack, figure)
+                        {
+                            ancestry.figures_with_blocks.insert(figure);
+                        }
                         if let SlotKey::FigureBody(figure) = slot {
                             if ancestry.in_artifact.contains(&location) {
-                                ancestry.figures_with_artifacts.insert(figure);
+                                // A figure that ends the page is still open
+                                // where the page's footer is drawn.
+                                if !is_in_margin_after(stack, figure) {
+                                    ancestry.figures_with_artifacts.insert(figure);
+                                }
                             } else if !ancestry.absorbed.contains(&location) {
-                                let placed = is_placed_in(stack, figure);
+                                // The picture of a chart whose package said
+                                // its data is a piece of it.
+                                // So is an image whose source is read, and
+                                // the labels laid over it.
+                                let is_said = inner.elem() == ImageElem::ELEM
+                                    && std::mem::take(&mut ancestry.is_image_said);
+                                let placed = is_said
+                                    || is_placed_in(stack, figure)
+                                    || ancestry.quiet.is_on();
                                 let node = flags.introspectable && is_node_kind(inner);
                                 let covered =
                                     ancestry.covered_by_par.contains_key(&location);
@@ -1792,6 +2734,11 @@ fn walk(
                                     // routes nothing.
                                     figure_par = Some(figure);
                                 } else if node {
+                                    if inner.elem() == ImageElem::ELEM {
+                                        ancestry.figures_with_images.insert(figure);
+                                    } else if inner.elem() != EquationElem::ELEM {
+                                        ancestry.figures_with_blocks.insert(figure);
+                                    }
                                     ancestry.note_figure_node(figure, placed);
                                 } else if inner.elem() == GridElem::ELEM {
                                     // Settled when the grid finds its anchor.
@@ -1802,19 +2749,44 @@ fn walk(
                             }
                         }
                     }
-                    Some(Found::InTable(owner)) => {
-                        if let Some((_, cells)) = ancestry.fragment_cells.get(&owner)
-                            && let Some((slot, _)) = cells.last()
-                        {
-                            ancestry.slots.insert(location, *slot);
-                            if cells.len() > 1 {
-                                ancestry
-                                    .pending_fragments
-                                    .push((location, cells.clone()));
-                            }
-                        }
-                    }
                     None => {}
+                }
+                if let Some((absorbed, slot)) = written {
+                    if !absorbed {
+                        ancestry.absorbed.remove(&location);
+                    }
+                    match slot {
+                        Some(slot) => ancestry.slots.insert(location, slot),
+                        None => ancestry.slots.remove(&location),
+                    };
+                }
+
+                let stands_alone = owns_items(inner)
+                    || owns_cells(inner)
+                    || is_quote
+                    || is_block_leaf(inner)
+                    || inner.elem() == HeadingElem::ELEM;
+                if let Some(parent) = ancestry.covered_by_par.get(&location).copied() {
+                    let figure = match ancestry.slots.get(&location) {
+                        Some(SlotKey::FigureBody(figure))
+                            if !ancestry.absorbed.contains(&location) =>
+                        {
+                            Some((*figure, is_placed_in(stack, *figure)))
+                        }
+                        _ => None,
+                    };
+                    let boxed = Boxed {
+                        location,
+                        is_block: stands_alone,
+                        is_grid: inner.elem() == GridElem::ELEM,
+                        figure,
+                        label_of: covered_label,
+                    };
+                    if let Some(open) =
+                        stack.iter_mut().rev().find(|open| open.location == parent)
+                    {
+                        open.boxed.push(boxed);
+                    }
                 }
 
                 let slot = opens;
@@ -1857,23 +2829,6 @@ fn walk(
                     }
                 }
 
-                // A cell may hold a broken row's content only if it is the
-                // cell at its position (not a repeated copy) and not in a
-                // footer, whose first copy is drawn below the row's first
-                // page.
-                let is_body_cell = match (slot, cell_owner, cell_position(inner)) {
-                    (Some(slot), Some(owner), Some((x, y))) => {
-                        let footer = stack
-                            .iter()
-                            .rev()
-                            .find(|open| open.location == owner)
-                            .and_then(|open| open.footer_start)
-                            .is_some_and(|start| y >= start)
-                            || is_footer_cell(inner);
-                        !footer && ancestry.cell_slot(owner, x, y) == Some(slot)
-                    }
-                    _ => false,
-                };
                 if let Some(parent) = stack.last_mut() {
                     parent.had_child = true;
                 }
@@ -1897,20 +2852,40 @@ fn walk(
                 }
                 stack.push(Open {
                     location,
+                    ends,
+                    late: late_span(inner),
                     floats: in_floats,
                     par,
                     is_artifact: inner.elem() == ArtifactElem::ELEM,
+                    is_margin: is_margin(inner),
+                    is_hidden: inner.elem() == HideElem::ELEM,
+                    is_heading: inner.elem() == HeadingElem::ELEM,
                     slot,
                     bracket: bracket == Some(admonition::Marker::Start),
                     title_of: label_owner.filter(|_| admonition::is_title(inner)),
                     absorbs: absorbs(inner),
+                    link: inner
+                        .to_packed::<LinkElem>()
+                        .and_then(|link| extract::link_dest(&link.dest)),
+                    listing: Listing::of(inner),
+                    is_output,
+                    is_captioned: shown_output::has_caption(inner),
+                    leaves_line,
+                    formula: inner
+                        .to_packed::<EquationElem>()
+                        .filter(|_| is_block_leaf(inner))
+                        .map(|equation| equation.body.clone()),
+                    figure_body: inner
+                        .to_packed::<FigureElem>()
+                        .map(|figure| figure.body.span()),
+                    lays_code_out,
+                    title: Title::of(inner, ancestry.page),
                     label_of,
                     prints_title: inner.elem() == OutlineElem::ELEM
                         || inner.elem() == BibliographyElem::ELEM,
                     owns_items: owns_items(inner),
                     owns_cells: owns_cells(inner),
-                    footer_start: footer_start(inner),
-                    is_body_cell,
+                    may_be_restyled,
                     is_grid: inner.elem() == GridElem::ELEM,
                     is_block: (is_node_kind(inner) && !is_par)
                         || inner.elem() == GridElem::ELEM,
@@ -1923,8 +2898,11 @@ fn walk(
                         .and_then(|figure| source_range(engine, figure.body.span())),
                     figure_par,
                     cell_owner,
-                    cell_position: cell_position(inner),
                     had_child: false,
+                    stands_alone,
+                    boxed: Vec::new(),
+                    has_words: false,
+                    is_remade: false,
                     glyphs_in_artifact: 0,
                     glyphs_outside_artifact: 0,
                     is_text_node: is_par || is_text_node(inner),
@@ -1939,7 +2917,19 @@ fn walk(
                         || inner.elem() == FootnoteEntry::ELEM,
                 });
             }
-            FrameItem::Tag(Tag::End(location, ..)) => {
+            FrameItem::Tag(tag @ Tag::End(location, ..)) => {
+                let end = ancestry.laid_out.len();
+                if let Some(labelled) = ancestry.labelled.get_mut(location) {
+                    if labelled.end.is_none() {
+                        labelled.end = Some(end);
+                        let is_over = |par: &&Location| {
+                            stack.iter().all(|open| open.location != **par)
+                        };
+                        labelled.first_par =
+                            labelled.around.first().filter(is_over).copied();
+                    }
+                }
+                ancestry.drawn_tables.follow(tag);
                 // Pop to the matching frame. Tags are balanced in practice;
                 // popping by search rather than blindly keeps a stray end tag
                 // from unwinding unrelated ancestors.
@@ -1949,28 +2939,82 @@ fn walk(
                     .iter()
                     .rposition(|open| open.location == *location && !open.bracket)
                 {
-                    for open in stack.drain(index..) {
-                        // A cell holding only untagged content (a `rect`, a
-                        // line) counts as holding nothing here: what follows
-                        // in its table is still a broken row's content.
-                        if let (Some(slot), Some(owner), Some((_, row))) =
-                            (open.slot, open.cell_owner, open.cell_position)
-                            && !open.had_child
-                            && open.is_body_cell
+                    let placed = stack[..index].iter().any(|open| open.is_placed);
+                    // An element that ends in a paragraph leaves it open.
+                    let end = stack
+                        .iter()
+                        .position(|open| open.ends.contains(location))
+                        .unwrap_or(stack.len());
+                    let in_artifact = scope.in_artifact(&stack[..index]);
+                    for open in stack.drain(index..end) {
+                        if open.is_heading
+                            && !in_artifact
+                            && (open.glyphs_in_artifact == 0
+                                || open.glyphs_outside_artifact > 0)
                         {
-                            let (last_row, cells) =
-                                ancestry.fragment_cells.entry(owner).or_default();
-                            if *last_row != row {
-                                *last_row = row;
-                                cells.clear();
-                            }
-                            cells.push((slot, open.location));
+                            ancestry.written_headings.insert(open.location);
                         }
                         if let Some(figure) = open.figure_par {
                             if open.glyphs_outside_artifact > 0 {
                                 ancestry.figures_with_nodes.insert(figure);
-                            } else if open.glyphs_in_artifact > 0 {
+                            } else if open.glyphs_in_artifact > 0
+                                && !ancestry.margin_pars.contains_key(&open.location)
+                            {
                                 ancestry.figures_with_artifacts.insert(figure);
+                            }
+                        }
+                        // A show rule that boxes a quote and lays it out in a
+                        // grid leaves its text one paragraph.
+                        let quoted = |inner: &Boxed| {
+                            let slot = ancestry.slots.get(&inner.location);
+                            matches!(slot, Some(SlotKey::QuoteBody(_)))
+                        };
+                        // A box set at a point of a figure is a piece of its
+                        // drawing: the legend of a chart, laid out in a grid.
+                        let drawn = placed
+                            && open.boxed.iter().any(|inner| inner.figure.is_some());
+                        let own = |inner: &Boxed| {
+                            ancestry.covered_by_par.get(&inner.location)
+                                == Some(&open.location)
+                        };
+                        let holds_blocks = open.boxed.iter().any(|inner| {
+                            inner.is_block && !(inner.is_grid && quoted(inner))
+                        });
+                        let par = open.par.as_ref().and_then(|par| {
+                            Some(&par.content.to_packed::<ParElem>()?.body)
+                        });
+                        if open.is_remade && !open.has_words {
+                            ancestry.open_shell(open.location, &open.boxed);
+                        } else if let Some(body) = par
+                            && !open.has_words
+                            && !drawn
+                            && !extract::holds_code_lines(body)
+                            // In a line, code says its words there.
+                            && (!extract::holds_code(body)
+                                || ancestry
+                                    .covered_by_par
+                                    .contains_key(&open.location))
+                            // Words it has, that are laid out in a block of
+                            // it: a show rule sets the paragraph in a grid.
+                            && !extract::has_words(body)
+                            && (holds_blocks
+                                || !open.boxed.iter().any(|inner| inner.is_grid)
+                                    && extract::only_boxes(body).is_some_and(|boxes| {
+                                        // Or a box in its box is one.
+                                        let own = || open.boxed.iter().filter(|b| own(b));
+                                        own().count() > boxes
+                                            || own().any(|b| {
+                                                ancestry.boxed_shells.contains_key(&b.location)
+                                            })
+                                    }))
+                        {
+                            // In a paragraph that has words, it is text of it.
+                            if ancestry.covered_by_par.contains_key(&open.location) {
+                                ancestry
+                                    .boxed_shells
+                                    .insert(open.location, open.boxed.clone());
+                            } else {
+                                ancestry.open_shell(open.location, &open.boxed);
                             }
                         }
                         if open.is_text_node
@@ -1978,6 +3022,11 @@ fn walk(
                             && open.glyphs_in_artifact > 0
                         {
                             ancestry.in_artifact.insert(open.location);
+                        }
+                        // Its content may follow it, a page at a time.
+                        if matches!(open.slot, Some(SlotKey::Cell(_))) && !open.had_child
+                        {
+                            ancestry.cell_stacks.keep(open.location, vec![open]);
                         }
                     }
                 }
@@ -2004,6 +3053,13 @@ fn walk(
                         Some((_, count)) => *count += text.glyphs.len(),
                         None => counts.push((locale, text.glyphs.len())),
                     }
+                }
+                // The space between two boxes is no word.
+                if !text.text.trim().is_empty()
+                    && let Some(index) = stack.iter().rposition(|open| open.par.is_some())
+                    && !stack[index + 1..].iter().any(|open| open.stands_alone)
+                {
+                    stack[index].has_words = true;
                 }
                 for open in stack.iter_mut() {
                     if open.is_text_node {
@@ -2039,35 +3095,29 @@ fn close_bracket(stack: &mut Vec<Open>) -> Option<Location> {
 /// `location` in its own content, realized: then its text leaves that
 /// element out when it is an excluded scope.
 fn holds_tag_of(stack: &[Open], par: Location, location: Location) -> bool {
-    let Some(content) = stack
+    stack
         .iter()
         .rev()
         .find(|open| open.location == par)
         .and_then(|open| open.par.as_ref())
-        .map(|par| &par.content)
-    else {
-        return false;
-    };
-    content
-        .traverse(&mut |element: Content| match element
-            .to_packed::<typst_library::introspection::TagElem>(
-        ) {
-            Some(tag) if tag.tag.location() == location => ControlFlow::Break(()),
-            _ => ControlFlow::Continue(()),
-        })
-        .is_break()
+        .is_some_and(|par| holds_tag(&par.content, location))
 }
 
-/// The innermost slot enclosing an element held by `held_by` (see
-/// [`Floats::holding`]): the innermost open slot that encloses it (see
+/// Whether `content` holds a tag of the element at `location`.
+fn holds_tag(content: &Content, location: Location) -> bool {
+    children::traverse(content, &mut |element| match element.to_packed::<TagElem>() {
+        Some(tag) if tag.tag.location() == location => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
+/// The innermost slot enclosing an element drawn in the float `held_by`, if
+/// any: the innermost open slot that encloses it (see
 /// [`Open::encloses`]) or, for a float's body, the slot open where the float
 /// is written. A float's body can be drawn before that slot opens — on an
 /// earlier page, while its list is already open — and then only the
 /// float's own record says where it belongs.
-///
-/// An element laid out in a table or a grid with no cell open around it is
-/// the content of a row laid out across pages, whose cells' tags closed
-/// before it (see the module docs): `InTable` names that table or grid.
 ///
 /// A slot that `own`, the element itself, opens is never its slot. A figure
 /// with a `placement` floats through a `place` that its own show rule
@@ -2078,34 +3128,46 @@ fn innermost_slot(
     floats: &Floats,
     held_by: &[usize],
     own: Location,
-) -> Option<Found> {
+) -> Option<SlotKey> {
     let written_in = held_by
         .iter()
         .filter_map(|index| floats.all[*index].slot)
         .find(|slot| slot.location() != own);
-    for open in stack.iter().rev().filter(|open| open.encloses(floats, held_by)) {
+    let around = stack.iter().rev().filter(|open| !open.lays_code_out);
+    for open in around.filter(|open| open.encloses(floats, held_by)) {
         if open.owns_cells {
-            return Some(Found::InTable(open.location));
+            return None;
         }
         let Some(slot) = open.slot else { continue };
         // A slot inside the float's body is the element's own. One the
         // float is written in may have a deeper one that is not open yet.
         let in_body =
             held_by.is_empty() || held_by.iter().any(|index| open.floats.contains(index));
-        return Some(Found::Slot(if in_body {
-            slot
-        } else {
-            written_in.unwrap_or(slot)
-        }));
+        return Some(if in_body { slot } else { written_in.unwrap_or(slot) });
     }
-    written_in.map(Found::Slot)
+    written_in
 }
 
-/// What [`innermost_slot`] finds.
-enum Found {
-    Slot(SlotKey),
-    /// Laid out directly in this table or grid, outside any cell.
-    InTable(Location),
+/// The listing whose code block is open around what comes next, unless an
+/// output of its show rule is open in it.
+fn around_listing(stack: &[Open]) -> Option<&Listing> {
+    for open in stack.iter().rev() {
+        // An output may be a block of code of its own, with its own listing.
+        if open.listing.is_some() || open.is_output {
+            return open.listing.as_ref();
+        }
+    }
+    None
+}
+
+/// The figure in whose body the innermost cells of `stack` are laid out, when
+/// nothing but cells stands between.
+fn figure_of_cells(stack: &[Open]) -> Option<Location> {
+    let mut slots = stack.iter().rev().filter_map(|open| open.slot);
+    match slots.find(|slot| !matches!(slot, SlotKey::Cell(_)))? {
+        SlotKey::FigureBody(figure) => Some(figure),
+        _ => None,
+    }
 }
 
 /// A half-open byte range in one source file.
@@ -2131,11 +3193,26 @@ fn source_range(engine: &Engine, span: Span) -> Option<SourceRange> {
 ///
 /// Spans from other files are ignored: content pulled in from a template or
 /// a `#let` defined elsewhere would otherwise stretch the range across a file
-/// it says nothing about.
+/// it says nothing about. So are the markers of a list and the separator of a
+/// term list: a rule at the top of the document may have set them.
 fn content_range(engine: &Engine, content: &Content) -> Option<SourceRange> {
     let mut range = source_range(engine, content.span());
     let file = range.map(|r| r.file).or_else(|| content.span().id())?;
-    let _ = content.traverse(&mut |element| {
+    let mut set_by_rule = FxHashSet::default();
+    let _ = children::traverse(content, &mut |element| {
+        if set_by_rule.contains(&element.span()) {
+            return ControlFlow::Continue(());
+        }
+        let styles = StyleChain::default();
+        if let Some(list) = element.to_packed::<ListElem>()
+            && let ListMarker::Content(markers) = &list.marker.get_ref(styles).v
+        {
+            markers
+                .iter()
+                .for_each(|marker| set_by_rule.extend(body_spans(marker)));
+        } else if let Some(terms) = element.to_packed::<TermsElem>() {
+            set_by_rule.extend(body_spans(terms.separator.get_ref(styles)));
+        }
         if let Some(found) = source_range(engine, element.span())
             && found.file == file
         {
@@ -2160,6 +3237,9 @@ fn open_par(engine: &Engine, floats: &Floats, inner: &Content) -> OpenPar {
         range: content_range(engine, inner),
         content: inner.clone(),
         text: OnceCell::new(),
+        spans: OnceCell::new(),
+        boxes: OnceCell::new(),
+        card_letters: OnceCell::new(),
         floats: Vec::new(),
         floats_by_source: Vec::new(),
         body_of: Vec::new(),
@@ -2171,7 +3251,11 @@ fn open_par(engine: &Engine, floats: &Floats, inner: &Content) -> OpenPar {
         if by_range || by_text {
             par.floats.push(index);
         }
-        let sure = by_range || (by_text && par.range.is_none());
+        // A show rule written in the same file gives the paragraph a range
+        // that goes from the rule to the body of the float.
+        let from_rule =
+            || by_text && !by_range && float.meets(&par) && float.holds_in_body(&par);
+        let sure = by_range || (by_text && par.range.is_none()) || from_rule();
         if sure {
             par.floats_by_source.push(index);
         }
@@ -2255,13 +3339,21 @@ fn open_par(engine: &Engine, floats: &Floats, inner: &Content) -> OpenPar {
 /// so is a box inside a float whose body realizes to other words than it is
 /// written with.
 fn covering_par(stack: &[Open], par: &OpenPar) -> Option<Location> {
-    let nearest = stack.iter().rev().find(|open| open.par.is_some())?;
+    let around = stack.iter().rposition(|open| open.par.is_some())?;
+    let nearest = &stack[around];
     let parent = nearest.par.as_ref()?;
+    // What such a figure holds is its own.
+    if stack[around + 1..].iter().any(|open| open.leaves_line) {
+        return None;
+    }
     // A paragraph any float may hold is never covered, unless some float
     // surely holds it and the parent is the body of every float that surely
     // holds it: then it is a box in that body. An empty sure set never
     // permits absorption.
+    // The words of a part of a number are likely found in some float too.
+    let is_word_of_float = || par.floats_by_source.is_empty() && is_in_cards(parent, par);
     if !par.floats.is_empty()
+        && !is_word_of_float()
         && (par.floats_by_source.is_empty()
             || !par
                 .floats_by_source
@@ -2270,11 +3362,116 @@ fn covering_par(stack: &[Open], par: &OpenPar) -> Option<Location> {
     {
         return None;
     }
+    // What a `context` or `layout` block in the enclosing paragraph returned:
+    // that paragraph holds the block itself, not its text. A paragraph takes
+    // the block's place there (see `Realized::paragraph_body`); a list, a
+    // table or a callout cannot, and is a node of its own.
+    if let Some((_, span)) = late_maker(stack, &par.content)
+        && parent.spans().contains(&span)
+    {
+        let nearest_index = stack.iter().rposition(|open| open.par.is_some())?;
+        // A cell or an item that holds the block is in the enclosing
+        // paragraph too.
+        let in_block = stack[nearest_index + 1..]
+            .iter()
+            .skip_while(|open| open.late.is_none())
+            .any(|open| open.is_block || open.bracket);
+        return (par.content.is::<ParElem>() && !in_block).then_some(nearest.location);
+    }
     let covered = match (parent.range, par.range) {
         (Some(outer), Some(inner)) if outer.file == inner.file => contains(outer, inner),
         _ => occurs_as_words(parent.text(), par.text()),
-    };
+    } || is_in_box(parent, par)
+        || is_code_of(parent, par);
     covered.then_some(nearest.location)
+}
+
+/// Whether `par` lays out code that `parent` holds, as a show rule draws it.
+fn is_code_of(parent: &OpenPar, par: &OpenPar) -> bool {
+    let Some(par) = par.content.to_packed::<ParElem>() else { return false };
+    let spans = extract::code_spans(&par.body);
+    spans
+        .iter()
+        .any(|span| !span.is_detached() && parent.spans().contains(span))
+}
+
+/// Whether `par` is what a box in `parent` holds, in the words of a line: a
+/// box that a function of another file returns shows it by neither its range
+/// nor, for a piece of a word, its text.
+fn is_in_box(parent: &OpenPar, par: &OpenPar) -> bool {
+    let span = par.content.span();
+    if span.is_detached() {
+        !par.text().is_empty() && parent.boxes().texts().contains(par.text())
+    } else {
+        parent.boxes().spans.contains(&span) || is_in_cards(parent, par)
+    }
+}
+
+/// Whether `par` is in one of the boxes that are all `parent` lays out: a
+/// card that a package lays out around the author's words, the parts of a
+/// number aligned on its point.
+fn is_in_cards(parent: &OpenPar, par: &OpenPar) -> bool {
+    parent.spans().contains(&par.content.span())
+        && parent.card_letters().is_some_and(|text| {
+            // By its letters and digits alone: a formula is written `10^2`
+            // where its line reads "102", and boxes that follow each other
+            // leave no space between their words.
+            let part = letters(par.text());
+            !part.is_empty() && text.contains(&part)
+                || par.body().is_some_and(extract::is_blank_formula)
+        })
+}
+
+/// The letters and digits of a text.
+fn letters(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// Whether `body` holds nothing but the words of a line, boxes included.
+fn is_inline(body: &Content) -> bool {
+    children::traverse(body, &mut |element| {
+        let elem = element.elem();
+        if elem == BlockElem::ELEM
+            || elem == StackElem::ELEM
+            || elem == AlignElem::ELEM
+            || elem == PlaceElem::ELEM
+            || elem == ParbreakElem::ELEM
+            || elem == GridElem::ELEM
+            || (is_node_kind(element) && elem != EquationElem::ELEM)
+        {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_continue()
+}
+
+/// The outermost `context` or `layout` block that made the paragraph `par`,
+/// laid out inside the nearest open paragraph, with its span: one opened
+/// between the two, or one whose tag opens `par` itself (realization groups
+/// a block's tags into the paragraph its content makes).
+fn late_maker(stack: &[Open], par: &Content) -> Option<(Location, Span)> {
+    let nearest = stack.iter().rposition(|open| open.par.is_some())?;
+    if let Some(open) = stack[nearest + 1..]
+        .iter()
+        .find_map(|open| Some((open.location, open.late?)))
+    {
+        return Some(open);
+    }
+    let tags = extract::first_tags(&par.to_packed::<ParElem>()?.body);
+    tags.iter().find_map(|tag| match tag {
+        Tag::Start(inner, _) => Some((inner.location()?, late_span(inner)?)),
+        Tag::End(..) => None,
+    })
+}
+
+/// The span of a `context` or `layout` block, whose content exists only
+/// once it has run.
+fn late_span(inner: &Content) -> Option<Span> {
+    (inner.is::<ContextElem>() || inner.is::<LayoutElem>())
+        .then(|| inner.span())
+        .filter(|span| !span.is_detached())
 }
 
 /// Whether `needle` occurs in `haystack` with no letter or digit glued to

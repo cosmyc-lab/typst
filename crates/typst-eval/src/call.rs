@@ -165,6 +165,9 @@ fn eval_math_call(vm: &mut Vm, math_call: ast::MathCall) -> SourceResult<Value> 
 
 /// Call a function.
 fn call_func(vm: &mut Vm, func: Func, args: Args, span: Span) -> SourceResult<Value> {
+    if let Some(value) = crate::adapt::call(vm, &func, &args, span) {
+        return Ok(value);
+    }
     let func = func.spanned(span);
     let f = || func.call(&mut vm.engine, vm.context, args, span);
 

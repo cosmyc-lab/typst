@@ -7,8 +7,8 @@ exporter inside this fork of the Typst compiler.
 
 A fork of the Typst compiler that adds **`typst-cnd`**, an exporter crate that
 compiles `.typ` sources into **CND** JSON, a structured document format defined
-by the CND standard and its SDK (`cnd-sdk`). Everything else is upstream Typst,
-merged regularly.
+by the CND standard and its SDK (`cnd-sdk`). The rest is upstream Typst,
+merged regularly, with the few changes the exporter needs.
 
 | Piece | Location | Role |
 |---|---|---|
@@ -16,8 +16,15 @@ merged regularly.
 | **typst-cnd** | `crates/typst-cnd/` | Typst → CND JSON exporter |
 | CND standard and SDK | `cnd-sdk` (separate repository) | Format definition, validation, consumers |
 
-**Do not** patch `typst-layout` / `typst-eval` unless a public API gap forces
-it. Exporter logic lives in `crates/typst-cnd/`, a peer of `typst-html` and
+**Do not** patch the upstream crates unless the exporter cannot do without.
+What is changed there today:
+
+| Change | Where | Why |
+|---|---|---|
+| Adapters for drawing packages | `crates/typst-eval/adapters/`, `src/adapt.rs` | A package knows what it draws; its output only has shapes. An adapter keeps the first for the CND, and the page does not change |
+| Behaviour of the published Typst | `typst-library`, `typst-layout`, `typst-pdf`, `codex` symbols | Packages and documents written for the released version must compile on a base that is ahead of it |
+
+Exporter logic lives in `crates/typst-cnd/`, a peer of `typst-html` and
 `typst-pdf`; `typst-cli` only wires it in as an output format.
 
 ## Entry point
@@ -36,7 +43,10 @@ Validation, chunking, indexing, rendering, …
 `typst compile <file> --format cnd` (or an output path ending in `.cnd`),
 which brings every standard CLI option (`--root`, `--font-path`,
 `--ignore-system-fonts`, `--deps`) plus one generic addition:
-`--inputs-file` (a JSON object of string values for `sys.inputs`).
+`--inputs-file` (a JSON object of string values for `sys.inputs`). With
+`--format cnd`, `--cnd-pdf`, `--cnd-preview` and `--cnd-drawings` also write
+the PDF, a picture of the first page and a picture of each drawing, from the
+same layout.
 The standalone `typst-cnd` binary remains for existing callers.
 
 ## Where typst-cnd hooks into Typst

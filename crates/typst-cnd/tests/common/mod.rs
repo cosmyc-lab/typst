@@ -179,6 +179,17 @@ pub fn cnd_for_example(name: &str) -> Cnd {
     cnd_from_document(&doc, source_info(&world, read), built_at_now())
 }
 
+/// The CND of an example whose drawings are said in words only, in the
+/// descriptions of their figures: what the readers of a drawing say before
+/// any of it becomes a `graph` or a `chart` node.
+pub fn cnd_in_words(name: &str) -> Cnd {
+    let mut world = ExampleWorld::new(&example_path(name));
+    world.inner = world.inner.without_feature(typst::Feature::CndStructures);
+    let doc = typst_cnd::compile(&world).output.expect("compile");
+    let read = world.input_files();
+    cnd_from_document(&doc, source_info(&world, read), built_at_now())
+}
+
 /// Every node of the tree in reading order, every slot entered.
 pub fn all_nodes(nodes: &[CndNode]) -> Vec<&CndNode> {
     let mut out = Vec::new();
@@ -282,6 +293,7 @@ pub fn walk_nodes(nodes: &[CndNode], stats: &mut NodeStats) {
             CndNode::Admonition(_) => stats.admonitions += 1,
             CndNode::List(_) => stats.lists += 1,
             CndNode::Terms(_) => stats.terms += 1,
+            CndNode::Graph(_) | CndNode::Chart(_) => {}
         }
     });
 }
@@ -588,6 +600,8 @@ pub fn node_type(node: &CndNode) -> &'static str {
         CndNode::Terms(_) => "terms",
         CndNode::Table(_) => "table",
         CndNode::Layout(_) => "layout",
+        CndNode::Graph(_) => "graph",
+        CndNode::Chart(_) => "chart",
     }
 }
 

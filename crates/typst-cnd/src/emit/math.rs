@@ -4,9 +4,12 @@ use typst_library::foundations::{Packed, StyleChain, Synthesize};
 use typst_library::introspection::Introspector;
 use typst_library::math::EquationElem;
 use typst_library::model::Refable;
+use typst_syntax::Span;
 
 use crate::emit::convert::{self, NodeRecord};
 use crate::emit::extract::extract_text;
+use crate::emit::formula_contexts;
+use crate::emit::latex::math_latex;
 use crate::emit::linear::math_linear;
 use crate::location::placeholder_location;
 use crate::model::{MathNode, RawSource};
@@ -20,14 +23,19 @@ pub fn convert(
     let mut equation = equation.clone();
     equation.synthesize(engine, styles)?;
 
-    let text = math_linear(&equation.body);
+    let (text, latex) = {
+        let _scoped = formula_contexts::within(equation.location());
+        (math_linear(&equation.body), math_latex(&equation.body))
+    };
     let numbering: Option<EcoString> = equation.numbering().and_then(|numbering| {
         let location = equation.location()?;
         equation
             .counter()
             .display_at(engine, location, styles, numbering, equation.span())
             .ok()
-            .map(|display| extract_text(&display))
+            .map(|display| {
+                extract_text(&convert::resolved(engine, display, location, styles))
+            })
     });
 
     let id = uuid::Uuid::new_v4();
@@ -38,14 +46,19 @@ pub fn convert(
 
     let mut node = MathNode::new(id, text, location);
     node.numbering = convert::numbering(numbering, None::<String>);
-    // An equation built in code around a formula (`#math.equation(block:
-    // true, alt: "…", $ x^2 $)`) has that formula's source, as inline math.
-    let source = if equation.body.is::<EquationElem>() {
+    let source = convert::source_text(engine, source_span(&equation));
+    node.raw = RawSource::formula(source, latex);
+
+    Ok((node, record))
+}
+
+/// Where the formula of an equation is written. One built in code around it
+/// (`#math.equation(block: true, alt: "…", $ x^2 $)`) has that formula's
+/// source, as inline math.
+pub fn source_span(equation: &Packed<EquationElem>) -> Span {
+    if equation.body.is::<EquationElem>() {
         equation.body.span()
     } else {
         equation.span()
-    };
-    node.raw = convert::source_text(engine, source).map(RawSource::typst);
-
-    Ok((node, record))
+    }
 }

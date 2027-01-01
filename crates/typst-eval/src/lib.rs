@@ -3,6 +3,7 @@
 pub(crate) mod ops;
 
 mod access;
+mod adapt;
 mod binding;
 mod call;
 mod code;

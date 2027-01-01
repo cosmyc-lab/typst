@@ -2,7 +2,7 @@
 // of the paragraph that holds it. Its text must appear once, whatever file
 // its spans come from — and a floated body must still appear.
 #set document(title: "Inline box identity", author: "typst-cnd")
-#import "_box_identity_lib.typ": pill, see
+#import "_box_identity_lib.typ": aligned, card, pill, see
 #set heading(numbering: "1.")
 
 = Detached spans <detached>
@@ -65,3 +65,11 @@ RF1 then #see(<detached>) tail.
 SA1 start of a paragraph #box[SA2 boxed] text.
 #place(bottom, float: true)[SA3 FLOATED BODY]
 SA4 Filler prose after the float, long enough to push the float onto a page of its own and to keep the two paragraphs apart and more and more words.
+
+#card[CD1 pay the bill][CD2 high]
+
+#aligned("7155", [.85], $plus.minus 0.02$)
+
+#aligned("7122", [], $plus.minus 1$)
+
+#aligned("7199", [], [])

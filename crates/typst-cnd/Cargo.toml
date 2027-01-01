@@ -33,6 +33,9 @@ sha2 = "0.10"
 hex = "0.4"
 time = { workspace = true, features = ["formatting", "parsing"] }
 unicode-math-class = { workspace = true }
+unicode-normalization = { workspace = true }
+libm = { workspace = true }
+usvg = { workspace = true }
 uuid = { version = "1", features = ["serde", "v4"] }
 clap = { workspace = true, features = ["derive"] }
 

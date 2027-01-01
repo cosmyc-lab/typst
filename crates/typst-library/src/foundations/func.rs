@@ -204,6 +204,17 @@ impl Func {
         }
     }
 
+    /// The names a closure uses of the scopes around it.
+    ///
+    /// Returns `None` if this is not a closure.
+    pub fn captured(&self) -> Option<&Scope> {
+        match &self.inner {
+            FuncInner::Closure(closure) => Some(&closure.captured),
+            FuncInner::With(with) => with.func.captured(),
+            _ => None,
+        }
+    }
+
     /// The function's title case name, for use in documentation (e.g. `Minimum`).
     ///
     /// Returns `None` if this is a closure.

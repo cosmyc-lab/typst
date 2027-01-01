@@ -7,6 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The `format` of a formula no Typst source spells.
+const LATEX: &str = "latex";
+
 /// The producer's verbatim source for a node, with its language. A bare
 /// string dropped the one thing a consumer needs in order to decide whether
 /// to attempt a parse: which language the content is in.
@@ -15,12 +18,55 @@ use serde::{Deserialize, Serialize};
 pub struct RawSource {
     pub format: String,
     pub value: String,
+    /// The same formula in LaTeX, when `value` is not (`math` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latex: Option<String>,
 }
 
 impl RawSource {
-    /// Every `raw` this producer emits is Typst source, by construction.
+    /// A source in Typst.
     pub fn typst(value: impl Into<String>) -> Self {
-        Self { format: "typst".into(), value: value.into() }
+        Self {
+            format: "typst".into(),
+            value: value.into(),
+            latex: None,
+        }
+    }
+
+    /// Put `next`, the source of what touches this one, after it. Two
+    /// languages do not mix: the LaTeX both have is then what stays.
+    fn join(&mut self, next: Self) {
+        // `$a$$b$` is two identifiers, not the one `ab` names.
+        let joined = |a: &str, b: &str| {
+            let apart = a.is_empty()
+                || b.is_empty()
+                || a.ends_with(char::is_whitespace)
+                || b.starts_with(char::is_whitespace);
+            format!("{a}{}{b}", if apart { "" } else { " " })
+        };
+        let latex = match (self.as_latex(), next.as_latex()) {
+            (Some(a), Some(b)) => Some(joined(a, b)),
+            _ => None,
+        };
+        if self.format == next.format {
+            self.value = joined(&self.value, &next.value);
+            self.latex = latex.filter(|_| self.format != LATEX);
+        } else if let Some(value) = latex {
+            *self = Self { format: LATEX.into(), value, latex: None };
+        }
+    }
+
+    fn as_latex(&self) -> Option<&str> {
+        if self.format == LATEX { Some(&self.value) } else { self.latex.as_deref() }
+    }
+
+    /// The `raw` of a formula: its Typst source with its LaTeX, or its LaTeX
+    /// alone when code made it and no source spells it.
+    pub fn formula(source: Option<String>, latex: Option<String>) -> Option<Self> {
+        match source {
+            Some(value) => Some(Self { latex, ..Self::typst(value) }),
+            None => latex.map(|value| Self { format: LATEX.into(), value, latex: None }),
+        }
     }
 }
 
@@ -188,13 +234,7 @@ pub fn canonical_marks(
             Some(last) if last.kind == m.kind && m.start <= last.end => {
                 last.end = last.end.max(m.end);
                 if let (Some(a), Some(b)) = (last.raw.as_mut(), m.raw) {
-                    // `$a$$b$` is two identifiers, not the one `ab` names.
-                    let apart = a.value.ends_with(char::is_whitespace)
-                        || b.value.starts_with(char::is_whitespace);
-                    if !apart && !a.value.is_empty() && !b.value.is_empty() {
-                        a.value.push(' ');
-                    }
-                    a.value.push_str(&b.value);
+                    a.join(b);
                 }
             }
             _ => merged.push(m),
@@ -277,6 +317,35 @@ mod tests {
     fn plain_text_serializes_as_value_only() {
         let json = serde_json::to_value(RichText::plain("a")).unwrap();
         assert_eq!(json, serde_json::json!({"value": "a"}));
+    }
+
+    #[test]
+    fn formulas_that_touch_join_their_latex() {
+        let formula = |start, end, source: Option<&str>, latex: Option<&str>| Mark {
+            raw: RawSource::formula(source.map(Into::into), latex.map(Into::into)),
+            ..mark(MATH, start, end)
+        };
+        let joined = |a, b| canonical_marks(2, vec![a, b], &mut [])[0].raw.clone();
+        assert_eq!(
+            joined(
+                formula(0, 1, Some("alpha"), Some(r"\alpha")),
+                formula(1, 2, Some("b"), Some("b"))
+            ),
+            RawSource::formula(Some("alpha b".into()), Some(r"\alpha b".into()))
+        );
+        // One that LaTeX cannot write: not the LaTeX of the other alone.
+        assert_eq!(
+            joined(formula(0, 1, Some("a"), Some("a")), formula(1, 2, Some("b"), None)),
+            RawSource::formula(Some("a b".into()), None)
+        );
+        // One that code made has no Typst source to join.
+        assert_eq!(
+            joined(
+                formula(0, 1, Some("alpha"), Some(r"\alpha")),
+                formula(1, 2, None, Some("b"))
+            ),
+            RawSource::formula(None, Some(r"\alpha b".into()))
+        );
     }
 
     #[test]

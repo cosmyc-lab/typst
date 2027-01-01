@@ -5,6 +5,7 @@ use typst_library::layout::{Em, HElem};
 use typst_library::model::HeadingElem;
 
 use crate::emit::convert::{self, NodeRecord, TextRecord};
+use crate::emit::extract::extract_text;
 use crate::emit::realized::Realized;
 use crate::location::placeholder_location;
 use crate::model::{HeadingNode, RichText, TextSlot};
@@ -13,7 +14,9 @@ use crate::model::{HeadingNode, RichText, TextSlot};
 ///
 /// Its text is read from the paragraphs laid out in it, as the page shows
 /// them, its numbering left out (see `Realized::owned`). A heading whose
-/// show rule lays out nothing (`show heading: none`) has an empty text.
+/// show rule lays out no text (`show heading: none`) keeps the author's:
+/// slides are made so, their title drawn by the page's header, and it is
+/// the only name their section has.
 ///
 /// Its `heading_path` holds its own segment only: the path of the section
 /// it sits in is prepended where it is placed (`convert::assemble`).
@@ -27,14 +30,31 @@ pub fn convert(
     let level = heading.resolve_level(styles).get() as i32;
     // Typst yields an empty string for an unnumbered heading; the format has
     // no such third state — `numbering` is a resolved value or absent.
-    let numbering: ecow::EcoString = heading.numbers.clone().unwrap_or_default();
-    let prefix = numbering_prefix(engine, heading, styles);
+    let mut numbering: ecow::EcoString = heading.numbers.clone().unwrap_or_default();
+    let number = shown_number(engine, heading, styles);
+    // Typst's own leaves out what a `context` block of the numbering returns.
+    if let Some(number) = number.as_ref().map(extract_text)
+        && number.trim().len() > numbering.trim().len()
+    {
+        numbering = number.trim().into();
+    }
+    // What Typst's heading rule lays out before the body: the number, then
+    // the weak spacing that separates them (the rule's
+    // `SPACING_TO_NUMBERING`).
+    let prefix = number
+        .map(|number| number + HElem::new(Em::new(0.3).into()).with_weak(true).pack());
+    let written = heading.body.plain_text();
+    // A heading with no words of its own shows its number as its title.
+    let prefix = prefix.filter(|_| !written.trim().is_empty());
     let (text, edges) = heading
         .location()
         .and_then(|loc| {
             realized.owned(engine, loc, prefix.as_ref(), Some(heading.body.clone()))
         })
-        .unwrap_or_else(|| (RichText::plain(""), TextRecord::new(TextSlot::Text)));
+        .filter(|(text, _)| !text.value.trim().is_empty())
+        .unwrap_or_else(|| {
+            (RichText::plain(written.trim()), TextRecord::new(TextSlot::Text))
+        });
     let title = path_text(&text.value, &edges);
     let segment = match (numbering.is_empty(), title.is_empty()) {
         (true, _) => title,
@@ -83,10 +103,9 @@ fn path_text(value: &str, edges: &TextRecord) -> String {
         .to_string()
 }
 
-/// What Typst's heading rule lays out before a numbered heading's body: the
-/// numbering, then the weak spacing that separates it from the body (the
-/// rule's `SPACING_TO_NUMBERING`). `None` for an unnumbered heading.
-fn numbering_prefix(
+/// The number of a heading as the page shows it. `None` for an unnumbered
+/// heading.
+fn shown_number(
     engine: &mut Engine,
     heading: &Packed<HeadingElem>,
     styles: StyleChain,
@@ -96,5 +115,5 @@ fn numbering_prefix(
     let numbers = Counter::of(HeadingElem::ELEM)
         .display_at(engine, location, styles, numbering, heading.span())
         .ok()?;
-    Some(numbers + HElem::new(Em::new(0.3).into()).with_weak(true).pack())
+    Some(convert::resolved(engine, numbers, location, styles))
 }

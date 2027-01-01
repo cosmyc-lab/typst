@@ -20,6 +20,19 @@
   ></a>
 </p>
 
+> This is a fork of [Typst](https://github.com/typst/typst) that can also write
+> a **CND**: a JSON document that holds the headings, paragraphs, tables,
+> formulas, charts and diagrams of the compiled document, and the links between
+> them, for programs to read.
+>
+> ```bash
+> cargo run -p typst-cli -- compile document.typ document.cnd
+> ```
+>
+> The format and a Python library to read it are in
+> [cnd-sdk](https://github.com/cosmyc-lab/cnd-sdk). [CONTEXT.md](CONTEXT.md)
+> says what the fork changes, and where. What follows is the README of Typst.
+
 Typst is a new markup-based typesetting system that is designed to be as powerful
 as LaTeX while being much easier to learn and use. Typst has:
 
