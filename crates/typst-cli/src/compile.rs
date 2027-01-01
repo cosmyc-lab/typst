@@ -28,6 +28,7 @@ use crate::args::{
     OutputFormat, WatchCommand,
 };
 use crate::deps::write_deps;
+use crate::preview::{Preview, preview};
 use crate::watch::Status;
 use crate::world::SystemWorld;
 use crate::{set_failed, terminal};
@@ -90,6 +91,8 @@ pub struct CompileConfig {
     pub cnd_preview: Option<PathBuf>,
     /// The PPI of that PNG.
     pub cnd_preview_ppi: f64,
+    /// Where to write the pictures of a CND's drawings, if anywhere.
+    pub cnd_drawings: Option<PathBuf>,
     /// The export cache for images, used for caching output files in `typst
     /// watch` sessions with images.
     pub export_cache: ExportCache,
@@ -153,10 +156,12 @@ impl CompileConfig {
             ))
         });
 
-        if (args.cnd_pdf.is_some() || args.cnd_preview.is_some())
+        if (args.cnd_pdf.is_some()
+            || args.cnd_preview.is_some()
+            || args.cnd_drawings.is_some())
             && output_format != OutputFormat::Cnd
         {
-            bail!("--cnd-pdf and --cnd-preview need --format cnd");
+            bail!("--cnd-pdf, --cnd-preview and --cnd-drawings need --format cnd");
         }
         if !(args.cnd_preview_ppi.is_finite() && args.cnd_preview_ppi > 0.0) {
             bail!("--cnd-preview-ppi must be a positive number");
@@ -290,6 +295,7 @@ impl CompileConfig {
             cnd_pdf: args.cnd_pdf.clone(),
             cnd_preview: args.cnd_preview.clone(),
             cnd_preview_ppi: args.cnd_preview_ppi,
+            cnd_drawings: args.cnd_drawings.clone(),
             diagnostic_format: args.process.diagnostic_format,
             open: args.open.clone(),
             export_cache: ExportCache::new(),
@@ -382,7 +388,11 @@ fn compile_and_export(
         OutputFormat::Bundle => typst::compile::<Bundle>(world)
             .and_then(|bundle| export_bundle(bundle, config)),
         OutputFormat::Cnd => {
-            let Warned { output, mut warnings } = typst_cnd::compile(&*world);
+            let Warned { output, mut warnings } = if config.watching {
+                typst_cnd::compile(&*world)
+            } else {
+                typst_cnd::compile_last(&*world)
+            };
             let result = output.and_then(|document| {
                 export_cnd(&document, world, config)?;
                 warnings.extend(export_cnd_renders(&document, config));
@@ -438,7 +448,7 @@ fn export_cnd(
 }
 
 /// Writes the optional renders of a CND compile (`--cnd-pdf`,
-/// `--cnd-preview`) from the pages the CND was read from. Each failure comes
+/// `--cnd-preview`, `--cnd-drawings`) from the pages the CND was read from. Each failure comes
 /// back as a warning named after its flag and never fails the compile: the
 /// CND is already written. A document without pages writes neither.
 fn export_cnd_renders(
@@ -450,42 +460,110 @@ fn export_cnd_renders(
     let Some(first) = paged.pages().first() else { return warnings };
 
     if let Some(path) = &config.cnd_pdf {
-        let Warned { output, warnings: pdf_warnings } =
-            typst_pdf::pdf(paged, &cnd_pdf_options(config));
-        warnings.extend(pdf_warnings.iter().map(|w| cnd_warning("cnd-pdf", &w.message)));
-        match output {
-            Ok(buffer) => {
-                if let Err(err) = std::fs::write(path, &buffer) {
-                    warnings.push(cnd_warning(
-                        "cnd-pdf",
-                        &eco_format!("failed to write PDF file ({err})"),
-                    ));
+        match unpanicked(|| typst_pdf::pdf(paged, &cnd_pdf_options(config))) {
+            Ok(Warned { output, warnings: pdf_warnings }) => {
+                warnings.extend(
+                    pdf_warnings.iter().map(|w| cnd_warning("cnd-pdf", &w.message)),
+                );
+                match output {
+                    Ok(buffer) => {
+                        if let Err(err) = std::fs::write(path, &buffer) {
+                            warnings.push(cnd_warning(
+                                "cnd-pdf",
+                                &eco_format!("failed to write PDF file ({err})"),
+                            ));
+                        }
+                    }
+                    Err(errors) => warnings.extend(
+                        errors.iter().map(|e| cnd_warning("cnd-pdf", &e.message)),
+                    ),
                 }
             }
-            Err(errors) => {
-                warnings
-                    .extend(errors.iter().map(|e| cnd_warning("cnd-pdf", &e.message)));
-            }
+            Err(message) => warnings.push(cnd_warning("cnd-pdf", &message)),
         }
     }
 
     if let Some(path) = &config.cnd_preview {
-        // The CND world registers no PNG format, so the document holds no
-        // PNG options to read; `--cnd-preview-ppi` sets the only one there is.
-        let options = cnd_preview_options(config).resolve(&PngFormatOptions::default());
-        let written = typst_render::render(first, &options)
-            .encode_png()
-            .map_err(|err| eco_format!("failed to encode PNG file ({err})"))
-            .and_then(|buf| {
-                std::fs::write(path, buf)
-                    .map_err(|err| eco_format!("failed to write PNG file ({err})"))
-            });
+        match preview(first, config.cnd_preview_ppi) {
+            Some(Preview { page, ppi, left_out }) => {
+                if left_out > 0 {
+                    warnings.push(cnd_warning(
+                        "cnd-preview",
+                        &eco_format!("{left_out} items cannot be drawn"),
+                    ));
+                }
+                // The CND world registers no PNG format, so the document holds
+                // no PNG options to read; `ppi` sets the only one there is.
+                let options =
+                    cnd_preview_options(ppi).resolve(&PngFormatOptions::default());
+                let written = unpanicked(|| typst_render::render(&page, &options))
+                    .and_then(|pixmap| {
+                        pixmap.encode_png().map_err(|err| {
+                            eco_format!("failed to encode PNG file ({err})")
+                        })
+                    })
+                    .and_then(|buf| {
+                        std::fs::write(path, buf).map_err(|err| {
+                            eco_format!("failed to write PNG file ({err})")
+                        })
+                    });
+                if let Err(message) = written {
+                    warnings.push(cnd_warning("cnd-preview", &message));
+                }
+            }
+            None => warnings.push(cnd_warning("cnd-preview", "the page is too large")),
+        }
+    }
+
+    if let Some(path) = &config.cnd_drawings {
+        let options = SvgOptions::default().resolve(&SvgFormatOptions::default());
+        let written = unpanicked(|| {
+            typst_cnd::drawing_pages(document)
+                .into_iter()
+                .map(|(id, page)| {
+                    (id.to_string(), typst_svg::svg(&page, &options).into())
+                })
+                .chain(typst_cnd::header_pages(document).into_iter().enumerate().map(
+                    |(i, page)| {
+                        (
+                            format!("header-{}", i + 1),
+                            typst_svg::svg(&page, &options).into(),
+                        )
+                    },
+                ))
+                .collect::<serde_json::Map<String, serde_json::Value>>()
+        })
+        .and_then(|pictures| {
+            serde_json::to_vec(&pictures)
+                .map_err(|err| eco_format!("failed to encode the drawings ({err})"))
+        })
+        .and_then(|json| {
+            std::fs::write(path, json)
+                .map_err(|err| eco_format!("failed to write the drawings ({err})"))
+        });
         if let Err(message) = written {
-            warnings.push(cnd_warning("cnd-preview", &message));
+            warnings.push(cnd_warning("cnd-drawings", &message));
         }
     }
 
     warnings
+}
+
+/// What `export` gives, or what it panicked with. The exporters give up so
+/// on a few documents they cannot draw (a pattern smaller than a pixel).
+fn unpanicked<T>(export: impl FnOnce() -> T) -> StrResult<T> {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(export));
+    std::panic::set_hook(hook);
+    result.map_err(|panic| {
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown reason");
+        eco_format!("the exporter panicked ({message})")
+    })
 }
 
 /// A render warning, prefixed with its flag so a caller can tell it from
@@ -505,11 +583,11 @@ fn cnd_pdf_options(config: &CompileConfig) -> PdfOptions {
     options
 }
 
-/// `--format png`'s options at `--cnd-preview-ppi`.
-fn cnd_preview_options(config: &CompileConfig) -> RenderOptions {
+/// `--format png`'s options at `ppi`.
+fn cnd_preview_options(ppi: f64) -> RenderOptions {
     RenderOptions {
         render_bleed: false,
-        format: PngFormatOptions { ppi: Some(Scalar::new(config.cnd_preview_ppi)) },
+        format: PngFormatOptions { ppi: Some(Scalar::new(ppi)) },
     }
 }
 

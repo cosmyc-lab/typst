@@ -2,12 +2,12 @@ mod common;
 
 use common::{
     NodeStats, all_example_files, all_nodes, all_nodes_full, all_texts,
-    assert_pool_refs_resolve, assert_refs_resolve, block_quotes, cite_pairs,
-    cnd_for_example, codepoint_slice, figure_by_label, find_by_label, find_heading,
-    find_lists, find_paragraph, find_terms, first_paragraph, footnote_pairs,
-    heading_by_label, incoming_count, label_exists, list_starting_with, mark_slices,
-    node_types, outer_lists, paragraph_at, paragraph_text, paragraph_values, ref_pairs,
-    span_slices, value, walk_nodes,
+    assert_labels_globally_unique, assert_pool_refs_resolve, assert_refs_resolve,
+    block_quotes, cite_pairs, cnd_for_example, codepoint_slice, figure_by_label,
+    find_by_label, find_heading, find_lists, find_paragraph, find_terms, first_paragraph,
+    footnote_pairs, heading_by_label, incoming_count, label_exists, list_starting_with,
+    mark_slices, node_types, outer_lists, paragraph_at, paragraph_text, paragraph_values,
+    ref_pairs, span_slices, value, walk_nodes,
 };
 use typst_cnd::{CndNode, RichText};
 
@@ -451,29 +451,18 @@ fn link_capture_maps_dest_kinds_and_does_not_disturb_ref_spans() {
     let span = list_link.text_span.as_ref().expect("a link in an item is spanned");
     assert_eq!(codepoint_slice(&list_text.value, span), "here");
 
-    // A paragraph-initial body that splits into two paragraphs (Critical 1's
-    // finding): the link opens the block with no leading text before it, so
-    // its `Tag::Start` sits before any paragraph group's trigger range and
-    // both tags stay in the outer flow — neither paragraph's own walk ever
-    // sees either tag, and the null-span flush in `extract.rs` has no open
-    // frame to catch. This currently drops the link entirely rather than
-    // null-spanning it on either paragraph; pinning that as today's
-    // (uncovered) behavior for this one shape, not as something this test
-    // claims is correct. A link with leading text before it in the same
-    // paragraph does not have this problem (see the other assertions above).
-    let first_half = find_paragraph(&cnd.nodes, "First half of a multi-paragraph")
-        .expect("the first half of the split link body");
-    let CndNode::Paragraph(first_half) = first_half else { unreachable!() };
-    assert!(
-        first_half.text.links.is_empty(),
-        "known gap: a `LinkElem` whose body splits into two paragraphs is \
-         dropped, not null-spanned — got {:?}",
-        first_half.text.links
-    );
-    let second_half = find_paragraph(&cnd.nodes, "Second half of the same link body")
-        .expect("the second half of the split link body");
-    let CndNode::Paragraph(second_half) = second_half else { unreachable!() };
-    assert!(second_half.text.links.is_empty(), "same known gap, other half");
+    // A body that splits into two paragraphs is around both: each is linked
+    // whole.
+    for half in ["First half of a multi-paragraph", "Second half of the same link body"] {
+        let Some(CndNode::Paragraph(half)) = find_paragraph(&cnd.nodes, half) else {
+            panic!("no paragraph {half:?}");
+        };
+        let [link] = &half.text.links[..] else {
+            panic!("one link: {:?}", half.text.links);
+        };
+        let span = link.text_span.as_ref().expect("a linked text is spanned");
+        assert_eq!(codepoint_slice(&half.text.value, span), *half.text.value);
+    }
 }
 
 #[test]
@@ -824,4 +813,101 @@ fn every_reference_marker_is_an_edge_of_its_own() {
         [some("a", "Section\u{a0}1"), some("a", "Section\u{a0}1")]
     );
     assert_eq!(incoming_count(&cnd.nodes, "a"), 3, "three texts reference it");
+}
+
+/// A link written around whole blocks is on each text in them.
+#[test]
+fn a_link_around_blocks_sits_on_their_texts() {
+    let cnd = cnd_for_example("links_around_blocks.typ");
+    let linked: Vec<(String, String)> = common::all_nodes(&cnd.nodes)
+        .into_iter()
+        .filter_map(|node| match node {
+            CndNode::Paragraph(paragraph) => {
+                let text = &paragraph.text;
+                let target = match (&text.links[..], &text.refs[..]) {
+                    ([link], []) => link.href.to_string(),
+                    ([], [_]) => "start".to_string(),
+                    _ => panic!("one edge on {:?}", text.value),
+                };
+                Some((text.value.to_string(), target))
+            }
+            _ => None,
+        })
+        .collect();
+    let expected = [
+        ("A whole block", "https://example.org/block"),
+        ("First of two.", "https://example.org/two"),
+        ("Second of two.", "https://example.org/two"),
+        ("Item one", "https://example.org/list"),
+        ("Item two", "https://example.org/list"),
+        ("Back to the start", "start"),
+        ("Badge", "https://example.org/pill"),
+        ("name", "https://example.org/pill"),
+    ];
+    let expected = expected.map(|(text, to)| (text.to_string(), to.to_string()));
+    assert_eq!(linked, expected);
+}
+
+#[test]
+fn links_lead_to_labels_on_what_is_no_node() {
+    let cnd = cnd_for_example("anchors.typ");
+    assert_labels_globally_unique(&cnd);
+    let of = |label: &str| find_by_label(&cnd.nodes, label);
+    let text = |label: &str| match of(label) {
+        Some(CndNode::Paragraph(par)) => par.text.value.clone(),
+        other => panic!("{label}: {other:?}"),
+    };
+    assert_eq!(text("group"), "First of the group.");
+    assert!(text("words").starts_with("Some named words in a line"));
+    assert!(matches!(of("before-list"), Some(CndNode::List(_))));
+    assert_eq!(text("end"), "The last words.");
+    // A label after a list is its last item's.
+    assert_eq!(text("last-item"), "Two.");
+    assert_eq!(text("begun"), "Begun.");
+    assert_eq!(text("page-end"), "Closing the page.");
+    let note = all_nodes_full(&cnd)
+        .into_iter()
+        .find(|node| node.base().label.as_deref() == Some("in-note"));
+    assert!(
+        matches!(note, Some(CndNode::Paragraph(par)) if par.text.value == "Note words."),
+        "{note:?}"
+    );
+    let Some(CndNode::Paragraph(word)) = find_paragraph(&cnd.nodes, "A word of") else {
+        panic!("no paragraph with the key");
+    };
+    assert_eq!(ref_pairs(&word.text), [("entry", Some(vec![10, 17]))]);
+    assert!(text("entry").starts_with("Key:"));
+    // The second label of one node leads there by the first.
+    assert!(!label_exists(&cnd.nodes, "words-too"));
+    // Nothing names it, or it is decorative, or it is a note, or a show rule
+    // leads its references elsewhere.
+    for label in ["unused", "ornament", "note", "key"] {
+        assert!(!label_exists(&cnd.nodes, label), "{label} is no node's");
+    }
+
+    let Some(CndNode::Paragraph(links)) = find_paragraph(&cnd.nodes, "See a group")
+    else {
+        panic!("no paragraph of links");
+    };
+    let pairs = ref_pairs(&links.text);
+    let targets: Vec<&str> = pairs.iter().map(|(label, _)| *label).collect();
+    assert_eq!(targets, ["group", "words", "words", "before-list", "end"]);
+    assert_eq!(
+        span_slices(&links.text, &pairs),
+        ["a group", "words", "more words", "a list", "the end"]
+    );
+}
+
+#[test]
+fn a_label_on_many_elements_is_numbered() {
+    let cnd = cnd_for_example("anchors.typ");
+    assert_labels_globally_unique(&cnd);
+    assert_eq!(
+        find_heading(&cnd.nodes, "Told apart").base.label.as_deref(),
+        Some("plain")
+    );
+    assert_eq!(
+        find_heading(&cnd.nodes, "By a rule").base.label.as_deref(),
+        Some("plain~2")
+    );
 }

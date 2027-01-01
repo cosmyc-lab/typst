@@ -433,6 +433,13 @@ pub struct ParElem {
     /// The contents of the paragraph.
     #[required]
     pub body: Content,
+
+    /// Fork-local (CND export): What the body prints, while a show rule of the
+    /// document is given the body as it was written. It takes the body's
+    /// place once the rules are done.
+    #[internal]
+    #[parse(None)]
+    pub printed: Option<Content>,
 }
 
 #[scope]

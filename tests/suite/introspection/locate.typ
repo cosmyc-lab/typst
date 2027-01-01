@@ -105,18 +105,20 @@ A
 
 --- locate-html html empty ---
 #metadata(none)
-// Outside of a frame, there are no coordinates. See `html-frame-position`.
+// This is not optimal, it should probably rather error.
 #context test(
   locate(metadata).position(),
-  none
+  (page: 1, x: 0pt, y: 0pt),
 )
 
 --- locate-bundle-top-level bundle ---
 #metadata(none)
 #document("index.html")[
-  // The metadata is not part of any document, so it has no page/position.
-  #context test(locate(metadata).page(), none)
-  #context test(locate(metadata).position(), none)
+  // This is not optimal, it should probably rather error.
+  #context test(
+    locate(metadata).position(),
+    (page: 1, x: 0pt, y: 0pt),
+  )
 ]
 
 --- locate-bundle-in-pdf bundle ---

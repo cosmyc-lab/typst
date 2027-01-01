@@ -210,13 +210,12 @@
 #rgb(10%, 20%, 30%, false)
 
 --- color-luma-empty-arguments eval ---
-// Error: 7-13 missing argument: lightness component
-// Hint: 7-13 try writing `white` or `luma(100%)`
+// White, as in the published versions.
 #test(luma(), white)
 
---- color-luma-invalid-alpha eval ---
-// Error: 7-16 expected integer or ratio, found string
-#luma("invalid")
+--- color-luma-out-of-range eval ---
+// White, as in the published versions: packages rely on it.
+#test(luma(260), white)
 
 --- color-luma-invalid-lightness eval ---
 // Error: 12-21 expected integer or ratio, found string

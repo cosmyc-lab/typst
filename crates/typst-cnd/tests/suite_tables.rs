@@ -509,6 +509,45 @@ fn a_broken_row_in_a_grid_stays_in_its_cell() {
     assert!(pages.last() > pages.first(), "the grid breaks: {pages:?}");
 }
 
+/// What one column leaves open at the end of a page, a table or a list, is not
+/// open in the column beside it.
+#[test]
+fn columns_across_pages_keep_apart() {
+    let cnd = cnd_for_example("columns_across_pages.typ");
+    let [CndNode::Layout(first), CndNode::Layout(second)] = &cnd.nodes[..] else {
+        panic!("two grids: {:?}", node_types(&cnd.nodes));
+    };
+    let CndNode::Table(table) = &first.cells[0].children[0] else {
+        panic!("a table: {:?}", node_types(&first.cells[0].children));
+    };
+    let inner: Vec<_> = table
+        .cells
+        .iter()
+        .map(|cell| first_paragraph(&cell.children))
+        .collect();
+    assert_eq!(inner, ["A1", "B1", "A2", "B2", "A3", "B3"]);
+    let beside: Vec<_> = first.cells[1..]
+        .iter()
+        .map(|cell| first_paragraph(&cell.children))
+        .collect();
+    assert_eq!(beside, ["Beside the table.", "Under the table.", "Last."]);
+    for (cell, items) in second
+        .cells
+        .iter()
+        .zip([["a1", "a2", "a3", "a4"], ["b1", "b2", "b3", "b4"]])
+    {
+        let [CndNode::List(list)] = &cell.children[..] else {
+            panic!("one list: {:?}", node_types(&cell.children));
+        };
+        let said: Vec<_> = list
+            .items
+            .iter()
+            .map(|item| first_paragraph(&item.children))
+            .collect();
+        assert_eq!(said, items);
+    }
+}
+
 /// The item paragraphs of the lists and term lists in the broken cell of
 /// the table or layout under `section`: one entry per container, each its
 /// items' paragraph values in order.
@@ -683,4 +722,67 @@ fn table_kind_hint_never_leaks() {
             }
         }
     }
+}
+
+/// A package that lays its table out by itself has no columns on the page:
+/// the marks of its adapter give each cell its place back.
+#[test]
+fn a_table_a_package_lays_out_has_its_cells() {
+    fn said(node: &CndNode) -> String {
+        let cells = |cells: &[typst_cnd::Cell]| {
+            let one = |cell: &typst_cnd::Cell| {
+                let words: Vec<String> = cell.children.iter().map(said).collect();
+                let head = if cell.is_header { "#" } else { "" };
+                format!("{},{}{head} {}", cell.row, cell.col, words.join(" "))
+            };
+            cells.iter().map(one).collect::<Vec<_>>().join("; ")
+        };
+        match node {
+            CndNode::Table(table) => format!("table({})", cells(&table.cells)),
+            CndNode::Layout(layout) => format!("layout({})", cells(&layout.cells)),
+            node => node.texts().iter().map(|text| text.value.as_str()).collect(),
+        }
+    }
+    let cnd = cnd_for_example("table_drawn.typ");
+    let read: Vec<String> = cnd.nodes.iter().map(said).collect();
+    assert_eq!(
+        read,
+        [
+            "table(0,0# Name; 0,1# Age; 1,0 Bob; 1,1 40; 2,1 41; 3,0 Ana; 3,1 )",
+            "table(0,0 Outer; 0,1 table(0,0 a; 0,1 b))",
+            "layout(0,0 Left; 0,1 Right)",
+        ]
+    );
+}
+
+/// An author's function that a package calls finds the marks of the adapter
+/// where it expects a cell's own content: the document is read without them.
+#[test]
+fn a_table_whose_author_reads_its_cells_is_read() {
+    let cnd = cnd_for_example("table_adapter_fails.typ");
+    let nodes = all_nodes(&cnd.nodes).into_iter();
+    let said: Vec<String> = nodes
+        .flat_map(|node| node.texts())
+        .map(|text| text.value.to_string())
+        .collect();
+    assert_eq!(said, ["1", "20", "3", "40", "4", "60"]);
+}
+
+/// A figure that floats out of a cell is drawn after the row's next cells and
+/// is still the cell's.
+#[test]
+fn a_figure_floating_in_a_broken_row_stays_in_its_cell() {
+    let cnd = cnd_for_example("floats_across_pages.typ");
+    let [CndNode::Table(table)] = &cnd.nodes[..] else {
+        panic!("one table: {:?}", node_types(&cnd.nodes));
+    };
+    let [left, right] = &table.cells[..] else { panic!("two cells") };
+    let [_, CndNode::Figure(hall), _] = &left.children[..] else {
+        panic!("a figure between two texts: {:?}", node_types(&left.children));
+    };
+    assert_eq!(first_paragraph(&hall.children), "Plan of the hall");
+    let [CndNode::Figure(theorem)] = &right.children[..] else {
+        panic!("a theorem: {:?}", node_types(&right.children));
+    };
+    assert_eq!(node_types(&theorem.children), ["paragraph", "paragraph"]);
 }

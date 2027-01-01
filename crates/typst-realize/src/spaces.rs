@@ -1,6 +1,6 @@
 //! The space collapsing and discarding infrastructure for realization.
 
-use codex::space_discarding::discard_space_between;
+use codex_spaces::space_discarding::discard_space_between;
 use typst_html::HtmlElem;
 use typst_library::foundations::{Content, StyleChain};
 use typst_library::introspection::TagElem;

@@ -270,6 +270,14 @@ impl Features {
     pub fn is_enabled(&self, feature: Feature) -> bool {
         self.0.contains(feature as usize)
     }
+
+    /// The same features without the given one.
+    pub fn without(&self, feature: Feature) -> Self {
+        Feature::all()
+            .chain([Feature::CndSemantics, Feature::CndAdapters, Feature::CndStructures])
+            .filter(|other| self.is_enabled(*other) && *other != feature)
+            .collect()
+    }
 }
 
 impl FromIterator<Feature> for Features {
@@ -289,22 +297,33 @@ pub enum Feature {
     Html,
     Bundle,
     A11yExtras,
-    /// Fork-local (CND export): force every fully-inline fragment body to be
-    /// realized into a real `ParElem` instead of being flattened into loose
-    /// inline content.
+    /// Fork-local (CND export): make the text of every fully-inline fragment
+    /// body locatable as a `ParElem`.
     ///
     /// Typst normally skips building a `ParElem` when a fragment (the body of
     /// a `block`, a grid cell, a `place`, a `box`, …) turns out to be entirely
     /// inline — see `is_fully_inline_or_neutral` in `typst-realize`. Such text
     /// is laid out correctly but never gets a `Location`, so it is invisible
     /// to `Introspector::query` and therefore missing from the CND export.
+    /// With this feature, the tags of the paragraph it would make are set
+    /// around it. The pages stay the same: they are also exported as the PDF
+    /// that goes with the CND.
     ///
     /// This is deliberately **not** listed in [`Feature::all`]: unlike the
-    /// other variants it is not a feature to trial, it changes layout (an
-    /// inline fragment becomes `FlowMode::Block`) and must never be switched
-    /// on for PDF/HTML/SVG output. It is enabled only by `typst-cnd`'s own
-    /// world, whose sole output is the CND semantic tree.
+    /// other variants it is not a feature to trial. It is enabled only by
+    /// `typst-cnd`'s own world.
     CndSemantics,
+    /// Fork-local (CND export): let an adapter stand around a function of a
+    /// drawing package and say, beside the drawing, what it holds. See
+    /// `typst_eval::adapt`. Set apart from [`Feature::CndSemantics`] so that
+    /// a document an adapter breaks compiles without it. Not listed in
+    /// [`Feature::all`] either.
+    CndAdapters,
+    /// Fork-local (CND export): write what a drawing holds as a `graph` or a
+    /// `chart` node of its figure, rather than as words in its description.
+    /// Without it, the words say all of it. Not listed in [`Feature::all`]
+    /// either.
+    CndStructures,
 }
 
 impl Feature {
@@ -325,6 +344,8 @@ impl Display for Feature {
             // Fork-local; `Display` is exhaustive, so this arm is required.
             // Deliberately *not* mirrored in `FromStr` below.
             Feature::CndSemantics => "cnd-semantics",
+            Feature::CndAdapters => "cnd-adapters",
+            Feature::CndStructures => "cnd-structures",
         })
     }
 }

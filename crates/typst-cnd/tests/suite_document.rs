@@ -716,9 +716,9 @@ fn walk_json(
 }
 
 #[test]
-fn cnd_version_is_0_5_0() {
+fn cnd_version_is_0_6_0() {
     for (name, cnd) in example_cnds() {
-        assert_eq!(cnd.cnd_version, "0.5.0", "{name}");
+        assert_eq!(cnd.cnd_version, "0.7.0", "{name}");
     }
 }
 

@@ -19,10 +19,10 @@ pub use crate::rich_text::{
     CiteRef, FootnoteRef, LinkRef, NodeRef, Numbering, RawSource, RichText,
 };
 
-/// The format version this producer emits. 0.5.0 moves the link families
-/// from nodes onto texts and gives every container block-node children
-/// (cnd-sdk ADR 0027); there is no 0.4 output.
-pub const CND_VERSION: &str = "0.5.0";
+/// The format version this producer emits. 0.7.0 adds the `latex` of a
+/// formula's `raw`; 0.6.0 adds the `graph` and `chart`
+/// nodes to 0.5.0 (cnd-sdk proposal 0014); there is no older output.
+pub const CND_VERSION: &str = "0.7.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,6 +124,8 @@ pub enum CndNode {
     Terms(TermsNode),
     Table(TableNode),
     Layout(LayoutNode),
+    Graph(GraphNode),
+    Chart(ChartNode),
 }
 
 /// One text of a node, as `CndNode::text_mut` addresses it. `Term(i)` is
@@ -157,6 +159,8 @@ impl CndNode {
             Self::Terms(n) => &n.base,
             Self::Table(n) => &n.base,
             Self::Layout(n) => &n.base,
+            Self::Graph(n) => &n.base,
+            Self::Chart(n) => &n.base,
         }
     }
 
@@ -174,6 +178,8 @@ impl CndNode {
             Self::Terms(n) => &mut n.base,
             Self::Table(n) => &mut n.base,
             Self::Layout(n) => &mut n.base,
+            Self::Graph(n) => &mut n.base,
+            Self::Chart(n) => &mut n.base,
         }
     }
 
@@ -207,6 +213,17 @@ impl CndNode {
             Self::Figure(n) => n.caption.iter().chain(n.description.iter()).collect(),
             Self::Admonition(n) => n.title.iter().collect(),
             Self::Terms(n) => n.items.iter().map(|item| &item.term).collect(),
+            Self::Graph(n) => {
+                let vertices = n.body.vertices.iter().map(|vertex| &vertex.text);
+                let edges = n.body.edges.iter().map(|edge| &edge.text);
+                vertices.chain(edges).flatten().collect()
+            }
+            Self::Chart(n) => {
+                let axes = n.body.axes.iter().map(|axis| &axis.text);
+                let series = n.body.series.iter().map(|series| &series.text);
+                let title = std::iter::once(&n.body.title);
+                title.chain(axes).chain(series).flatten().collect()
+            }
             Self::Code(_)
             | Self::Math(_)
             | Self::Image(_)
@@ -237,9 +254,12 @@ impl CndNode {
             Self::Layout(n) => {
                 n.cells.iter().map(|cell| cell.children.as_slice()).collect()
             }
-            Self::Paragraph(_) | Self::Code(_) | Self::Math(_) | Self::Image(_) => {
-                Vec::new()
-            }
+            Self::Paragraph(_)
+            | Self::Code(_)
+            | Self::Math(_)
+            | Self::Image(_)
+            | Self::Graph(_)
+            | Self::Chart(_) => Vec::new(),
         }
     }
 
@@ -256,9 +276,12 @@ impl CndNode {
             Self::Layout(n) => {
                 n.cells.iter_mut().map(|cell| &mut cell.children).collect()
             }
-            Self::Paragraph(_) | Self::Code(_) | Self::Math(_) | Self::Image(_) => {
-                Vec::new()
-            }
+            Self::Paragraph(_)
+            | Self::Code(_)
+            | Self::Math(_)
+            | Self::Image(_)
+            | Self::Graph(_)
+            | Self::Chart(_) => Vec::new(),
         }
     }
 }
@@ -547,6 +570,125 @@ pub struct LayoutNode {
     pub base: NodeBase,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cells: Vec<Cell>,
+}
+
+/// Things tied together: a flowchart, a circuit, a molecule (cnd-sdk
+/// proposal 0014).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct GraphNode {
+    #[serde(flatten)]
+    pub base: NodeBase,
+    #[serde(flatten)]
+    pub body: GraphBody,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct GraphBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ordered: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vertices: Vec<GraphVertex>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edges: Vec<GraphEdge>,
+}
+
+/// One thing of a graph. `key` is local to the graph.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct GraphVertex {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<RichText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct GraphEdge {
+    pub source: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_port: Option<String>,
+    #[serde(default, skip_serializing_if = "Direction::is_forward")]
+    pub direction: Direction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<RichText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    #[default]
+    Forward,
+    Both,
+    None,
+}
+
+impl Direction {
+    #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde hands a reference")]
+    fn is_forward(&self) -> bool {
+        *self == Self::Forward
+    }
+}
+
+/// Values against axes (cnd-sdk proposal 0014).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ChartNode {
+    #[serde(flatten)]
+    pub base: NodeBase,
+    #[serde(flatten)]
+    pub body: ChartBody,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ChartBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<RichText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub axes: Vec<ChartAxis>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub series: Vec<ChartSeries>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ChartAxis {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<RichText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<String>,
+}
+
+/// One series: each point has one value per axis, a number or a word.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ChartSeries {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<RichText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<Vec<serde_json::Value>>,
 }
 
 fn default_json_object() -> serde_json::Value {

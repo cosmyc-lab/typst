@@ -49,7 +49,10 @@ clap_complete = "4.2.1"
 clap_complete_nushell = "4.6.2"
 clap_mangen = { version = "0.3.0", features = ["env"] }
 codespan-reporting = "0.11"
-codex = { git = "https://github.com/typst/codex", rev = "2e43ab9" }
+codex = "0.3.0"
+# The spaces between lines of Chinese and Japanese, which 0.3.0 lacks. The
+# symbols stay those of the published Typst.
+codex-spaces = { package = "codex", git = "https://github.com/typst/codex", rev = "2e43ab9" }
 color-print = "0.3.6"
 comemo = "0.5.1"
 csv = "1"

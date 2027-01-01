@@ -154,7 +154,7 @@ fn math_marks(text: &RichText) -> Vec<(String, Option<String>)> {
 
 /// An equation in a parameterized function's body has the function's
 /// source, not this call's: the text is read from this instance instead,
-/// with no `raw`. A parameterless one is its own source.
+/// with its LaTeX as `raw`. A parameterless one is its own source.
 #[test]
 fn math_from_a_function_is_this_instance() {
     let cnd = cnd_for_example("marks.typ");
@@ -163,7 +163,10 @@ fn math_from_a_function_is_this_instance() {
     assert_eq!(text.value, "Calls: y^2 and x + y here.");
     assert_eq!(
         math_marks(text),
-        [("y^2".to_string(), None), ("x + y".to_string(), Some("x + y".to_string()))]
+        [
+            ("y^2".to_string(), Some(r"{\text{y}}^2".to_string())),
+            ("x + y".to_string(), Some("x + y".to_string())),
+        ]
     );
 }
 

@@ -447,6 +447,15 @@ pub struct CompileArgs {
     #[arg(long = "cnd-preview-ppi", value_name = "PPI", default_value_t = 72.0)]
     pub cnd_preview_ppi: f64,
 
+    /// Also writes the picture of each drawing, and of each image made from
+    /// bytes, to this path: a JSON object from the id of its node in the CND
+    /// to an SVG, cut out of the same layout. The decorative images at the
+    /// top of the first page, which are no node, come last as `header-1`,
+    /// `header-2`… Only with `--format cnd`. A
+    /// failure is a warning: the CND is still written.
+    #[arg(long = "cnd-drawings", value_name = "PATH", value_hint = ValueHint::FilePath)]
+    pub cnd_drawings: Option<PathBuf>,
+
     /// File path to which a Makefile with the current compilation's
     /// dependencies will be written.
     #[clap(long = "make-deps", value_name = "PATH", hide = true)]

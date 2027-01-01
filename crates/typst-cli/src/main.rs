@@ -10,6 +10,7 @@ mod info;
 mod init;
 mod inputs;
 mod packages;
+mod preview;
 mod query;
 mod terminal;
 #[cfg(feature = "self-update")]

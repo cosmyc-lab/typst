@@ -31,17 +31,20 @@ pub struct CndWorld {
 }
 
 /// Builds the standard library a CND compilation needs: `inputs` as
-/// `sys.inputs`, `features` plus [`Feature::CndSemantics`], and the `pdf`
+/// `sys.inputs`, `features` plus [`Feature::CndSemantics`],
+/// [`Feature::CndAdapters`] and [`Feature::CndStructures`], and the `pdf`
 /// format's bindings. It defines no global of its own: a document tags its
 /// content through the authoring package (`cnd.typ`) it imports.
 pub fn cnd_library(inputs: Dict, features: impl IntoIterator<Item = Feature>) -> Library {
-    // `Feature::CndSemantics` makes every fully-inline fragment body (a
-    // `block[…]`, a grid cell, a `place`, a `box`) realize into a real,
+    // `Feature::CndSemantics` marks every fully-inline fragment body (a
+    // `block[…]`, a grid cell, a `place`, a `box`) as a real,
     // locatable `ParElem`. Without it that text is laid out but never
     // located, so `Introspector::query` — the only source the CND emit
     // pipeline reads — cannot see it and the content is silently dropped.
-    let features: Features =
-        features.into_iter().chain([Feature::CndSemantics]).collect();
+    let features: Features = features
+        .into_iter()
+        .chain([Feature::CndSemantics, Feature::CndAdapters, Feature::CndStructures])
+        .collect();
     // Upstream #8496 made every export format opt-in: a format's bindings
     // (`pdf.embed`, `pdf.header-cell`, …) now exist only if the format is
     // registered here. Before it, `pdf` was defined unconditionally, so
@@ -118,6 +121,14 @@ impl CndWorld {
     /// enables none by default.
     pub fn with_features(mut self, features: impl IntoIterator<Item = Feature>) -> Self {
         self.library = LazyHash::new(cnd_library(self.inputs.clone(), features));
+        self
+    }
+
+    /// The same world without `feature`, one that [`cnd_library`] turns on.
+    pub fn without_feature(mut self, feature: Feature) -> Self {
+        let mut library = cnd_library(self.inputs.clone(), []);
+        library.features = library.features.without(feature);
+        self.library = LazyHash::new(library);
         self
     }
 

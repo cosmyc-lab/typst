@@ -1,0 +1,7 @@
+[package]
+name = "tablex"
+version = "0.0.1"
+entrypoint = "lib.typ"
+authors = ["typst-cnd"]
+license = "Apache-2.0"
+description = "A table that hands its cells to the author, the way tablex does."

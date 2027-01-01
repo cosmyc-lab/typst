@@ -4,7 +4,8 @@ use ecow::{EcoString, eco_vec};
 use typst_library::World;
 use typst_library::engine::Engine;
 use typst_library::foundations::{
-    Content, Label, NativeElement, Packed, Selector, StyleChain,
+    CONTEXT_RULE, Content, ContextElem, Label, NativeElement, Packed, Selector,
+    SequenceElem, StyleChain, StyledElem,
 };
 use typst_library::introspection::{Introspector, Location, Tag, TagElem};
 use typst_library::layout::GridElem;
@@ -18,12 +19,14 @@ use typst_library::visualize::ImageElem;
 use typst_syntax::{FileId, Span};
 use uuid::Uuid;
 
+use crate::document::Drawn;
 use crate::emit::ancestry::{Ancestry, SlotKey, SlotKind};
 use crate::emit::extract::{ExtractedMarker, LinkDest, MarkerKind};
 use crate::emit::realized::Realized;
+use crate::emit::restyled::Restyled;
 use crate::emit::{
-    admonition, code, extract, figure, heading, list, math, paragraph, quote,
-    reading_order, table,
+    admonition, children, code, drawing, drawn_table, extract, figure, heading, list,
+    math, paragraph, printed, program, quote, reading_order, restyled, table,
 };
 use crate::location::placeholder_location;
 use crate::model::{
@@ -244,6 +247,17 @@ pub struct ConvertContext {
     /// label on decorative content names nothing in the CND (cnd-sdk spec
     /// §2), so `refs::resolve_label` must not fall back to another node.
     pub artifact_locations: rustc_hash::FxHashSet<Location>,
+    /// The nodes a show rule makes again, which the label written in the
+    /// source names as well as the one the rule gives.
+    pub made_again: rustc_hash::FxHashSet<Uuid>,
+    /// The labels of elements that are no node themselves, which lead to the
+    /// node of `label_to_id` (see `refs::name_anchors`).
+    pub anchors: rustc_hash::FxHashSet<Label>,
+    /// The nodes that show something no file holds, a drawing or an image
+    /// made from bytes, with where it is laid out.
+    pub drawings: Vec<Drawn>,
+    /// See [`crate::CndDocument::header`].
+    pub header: Vec<Location>,
 }
 
 impl ConvertContext {
@@ -410,7 +424,7 @@ struct SkipRanges {
 }
 
 impl SkipRanges {
-    fn all(&self) -> impl Iterator<Item = &SourceRange> {
+    fn all(&self) -> impl Iterator<Item = &SourceRange> + Clone {
         self.containers.iter().chain(&self.headings)
     }
 }
@@ -489,7 +503,7 @@ fn is_attribution(quote: &QuoteSource, par: &Content) -> bool {
     let Some(attribution) = &quote.attribution else { return false };
     let mut in_body = false;
     let mut in_attribution = false;
-    let _ = par.traverse(&mut |element: Content| {
+    let _ = children::traverse(par, &mut |element| {
         let span = element.span();
         if span.is_detached() {
             return ControlFlow::Continue(());
@@ -524,14 +538,23 @@ fn enclosing_quote(ancestry: &Ancestry, location: Location) -> Option<Location> 
     None
 }
 
+/// Whether all a paragraph lays out was written in one of `skip_ranges`, the
+/// sources of the nodes that hold it already.
+///
+/// Its own span is that of its first piece. When that piece was written
+/// elsewhere, the others tell: `@fig` opens a sentence with the supplement
+/// of the figure, written there, when a show rule prints it.
 fn should_skip_paragraph<'a>(
     engine: &Engine,
-    content: &Content,
-    mut skip_ranges: impl Iterator<Item = &'a SourceRange>,
+    par: &Packed<ParElem>,
+    skip_ranges: impl Iterator<Item = &'a SourceRange> + Clone,
 ) -> bool {
-    source_range(engine, content.span()).is_some_and(|par_range| {
-        skip_ranges.any(|outer| range_contains(*outer, par_range))
-    })
+    let within = |span| {
+        source_range(engine, span).is_some_and(|range| {
+            skip_ranges.clone().any(|outer| range_contains(*outer, range))
+        })
+    };
+    within(par.span()) && extract::written_spans(&par.body).into_iter().all(within)
 }
 
 /// Whether a list, a table, a grid or a block quote laid out at `location`
@@ -567,6 +590,9 @@ pub fn convert_from_introspector(
 
     for elem in introspector.query(&FigureElem::ELEM.select()) {
         let Some(loc) = elem.location() else { continue };
+        if ancestry.is_listing_line(loc) {
+            continue;
+        }
         items.push((loc, elem));
     }
 
@@ -591,6 +617,18 @@ pub fn convert_from_introspector(
         }
         anchors.insert(loc, anchor);
         items.push((loc, elem.clone()));
+    }
+
+    // A drawing written straight in the text stands where its paragraph, or
+    // the first one in it, does.
+    for drawing in ancestry.loose_drawings() {
+        if ancestry.is_absorbed(drawing.location)
+            || ancestry.is_artifact(drawing.location)
+        {
+            continue;
+        }
+        anchors.insert(drawing.location, drawing.anchor);
+        items.push((drawing.location, drawing.content.clone()));
     }
 
     // An image is a node of its own: bare in the flow ("a bare image
@@ -690,7 +728,6 @@ pub fn convert_from_introspector(
         }
         items.push((loc, elem));
     }
-
     // Paragraphs skipped as part of an enclosing one, kept so that enclosing
     // paragraph can absorb their edges.
     let mut absorbed: Vec<(Location, Content)> = Vec::new();
@@ -698,10 +735,19 @@ pub fn convert_from_introspector(
     // the attribution is a text of the quote's own, and these paragraphs
     // carry its edges.
     let mut attributions: Vec<(Location, Content)> = Vec::new();
+    // The paragraphs that open with a heading, whose tags thus come after
+    // their own: they are text of its section.
+    let mut titled: rustc_hash::FxHashMap<Location, Location> =
+        rustc_hash::FxHashMap::default();
 
     for elem in introspector.query(&ParElem::ELEM.select()) {
         let Some(par) = elem.to_packed::<ParElem>() else { continue };
         let Some(loc) = elem.location() else { continue };
+        // The labels of a drawing outside any figure are its description,
+        // and the line boxed blocks stand on says nothing of its own.
+        if ancestry.in_loose_drawing(loc) || ancestry.is_shell(loc) {
+            continue;
+        }
         // A block quote's attribution is a text of the quote's own, read
         // from this paragraph, wherever it is laid out in the quote's body:
         // a show rule that boxes the quote makes it a covered paragraph.
@@ -735,14 +781,22 @@ pub fn convert_from_introspector(
         if ancestry.is_absorbed(loc) {
             continue;
         }
-        if is_routed(ancestry, loc) {
+        // Its span is that of the heading it opens with, whose words its text
+        // leaves out.
+        let run_in =
+            extract::run_in_heading(&par.body).or_else(|| ancestry.closed_heading(loc));
+        if let Some(heading) = run_in {
+            titled.insert(loc, heading);
+        } else if is_routed(ancestry, loc) {
             // A paragraph of a list item, a term's description, a cell, a
             // quote, a figure's body or a footnote entry is a node of that
             // slot, whatever container is around it.
-            if should_skip_paragraph(engine, &elem, skip_ranges.headings.iter()) {
+            if should_skip_paragraph(engine, par, skip_ranges.headings.iter()) {
                 continue;
             }
-        } else if should_skip_paragraph(engine, &elem, skip_ranges.all()) {
+        } else if !ancestry.margin_pars().contains_key(&loc)
+            && should_skip_paragraph(engine, par, skip_ranges.all())
+        {
             continue;
         }
         // A paragraph made only of text that belongs to another node (a
@@ -757,7 +811,7 @@ pub fn convert_from_introspector(
         // them, deliberately: they agree with the node's text.
         let source = |span| extract::source_text(engine, span);
         let body = realized.paragraph_body(loc).unwrap_or(&par.body);
-        let (extracted, emptied) = {
+        let (mut extracted, emptied) = {
             let _scoped = crate::emit::shown_quotes::within(&[loc]);
             extract::extract_paragraph(body, &source)
         };
@@ -769,6 +823,15 @@ pub fn convert_from_introspector(
         if extracted.value.trim().is_empty() {
             continue;
         }
+        if let Some(code) = extract::only_code_lines(body)
+            && let Some(loc) = code.location()
+        {
+            items.push((loc, code));
+            continue;
+        }
+        if let Some(link) = ancestry.link_around(loc) {
+            extracted.link_whole(link);
+        }
         realized.keep_extracted(loc, extracted);
         items.push((loc, elem));
     }
@@ -779,6 +842,9 @@ pub fn convert_from_introspector(
     // emitting it would add one copy of the footer — and one page number —
     // per page.
     items.retain(|(loc, _)| !ancestry.is_artifact(*loc));
+
+    // The labels of a drawing outside any figure are its description.
+    items.retain(|(loc, _)| !ancestry.in_loose_drawing(*loc));
 
     // An admonition in an inline `box` is rendered whole by the paragraph
     // holding the box, as a list or a table there is: when nothing of its
@@ -792,20 +858,48 @@ pub fn convert_from_introspector(
             || !ancestry.is_boxed_admonition(*loc, admonition::has_title(content))
     });
 
+    let after = ancestry
+        .loose_drawings()
+        .iter()
+        .map(|drawing| drawing.location)
+        .chain(titled.keys().copied())
+        .collect();
+    anchors.extend(titled);
     reading_order::sort_by_reading_order(
         &mut items,
         introspector,
         &doc_selector,
         &anchors,
+        &after,
     );
 
     realized.set_attributions(&attributions);
 
+    keep_as_written(&mut items, ancestry, styles);
+    let restyled = restyled::settle(&items, ancestry);
+    items.retain(|(loc, _)| !restyled.dropped.contains(loc) && !ancestry.is_remade(*loc));
+
+    ctx.header = header_images(introspector, ancestry, &items);
+
+    let features = &engine.library.features;
+    let writes_structures = features.is_enabled(typst_library::Feature::CndStructures);
     let mut nodes = Vec::with_capacity(items.len());
     for (location, content) in items {
         let site = Site {
             anchor: anchors.get(&location).copied(),
             drawing: content.is::<FigureElem>() && ancestry.is_drawing(location),
+            drawing_text: ancestry
+                .drawing_text(location)
+                .or_else(|| {
+                    let mut loose = ancestry.loose_drawings().iter();
+                    Some(
+                        &loose.find(|drawing| drawing.location == location)?.reading.text,
+                    )
+                })
+                .cloned(),
+            structured: writes_structures
+                .then(|| ancestry.structured(location).cloned())
+                .flatten(),
             // A text's language is written only where it differs from the
             // document's, which every text inherits (spec §4.1). A label
             // text reads its own (see `Realized::label`).
@@ -814,25 +908,125 @@ pub fn convert_from_introspector(
         // The texts it extracts are read where the page laid them out: its
         // own scope. A label text names the paragraphs it is read from.
         let _scoped = crate::emit::shown_quotes::within(&[location]);
-        if let Some(node) =
+        let is_drawing = site.drawing || !content.is::<FigureElem>();
+        let structured = site.structured.clone();
+        if let Some(mut node) =
             dispatch(engine, introspector, &content, site, &realized, styles, ctx)?
         {
+            let start = location;
+            let end = ancestry.drawing_end(location);
+            match &node {
+                CndNode::Figure(figure) if is_drawing => {
+                    ctx.drawings.push(Drawn { id: figure.base.id, start, end });
+                }
+                CndNode::Image(image) if image.path.is_none() => {
+                    ctx.drawings.push(Drawn { id: image.base.id, start, end });
+                }
+                _ => {}
+            }
+            if let Some(structured) = structured {
+                let shown = node.id();
+                node = figure::holding(node, structured);
+                if node.id() != shown {
+                    // A figure made around an image is laid out where it is.
+                    let record = NodeRecord {
+                        location: Some(location),
+                        label: None,
+                        state_metadata: serde_json::Map::new(),
+                        texts: Vec::new(),
+                    };
+                    ctx.register_records(Records {
+                        own: Vec::new(),
+                        synthetic: vec![(node.id(), record)],
+                    });
+                }
+            }
+            if restyled.written.contains(&location) {
+                ctx.register_records(restyled::write_items(&content, &mut node));
+            }
             nodes.push((location, node));
         }
     }
     // The footnote pool exists before its content is routed into it.
     crate::emit::pools::build_footnote_pool(engine, introspector, styles, ancestry, ctx)?;
-    ctx.roots = assemble(
+    let (roots, programs) = assemble(
         nodes,
         ancestry,
+        &restyled,
         ROUTED,
         &mut ctx.footnotes,
         &ctx.footnote_entry_to_pool,
     );
+    ctx.roots = roots;
+    programs.settle(ctx);
+    drawn_table::settle(ctx, ancestry.drawn_tables());
     drop_empty_generated_titles(ctx, ancestry);
+    printed::settle_numbers(&mut ctx.roots);
+    printed::drop_package_pictures(&mut ctx.roots);
     forget_dropped_nodes(ctx);
+    // What names the element as written names the one its rule made of it.
+    for (written, shown) in ancestry.remade() {
+        if let Some(id) = ctx.location_to_id.get(&shown).copied() {
+            ctx.location_to_id.insert(written, id);
+            ctx.made_again.insert(id);
+            // One label the rule gives to all it makes names none of them.
+            if let Some(record) = ctx.records.get_mut(&id)
+                && record
+                    .label
+                    .is_some_and(|label| introspector.query_label(label).is_err())
+            {
+                record.label = None;
+            }
+        }
+    }
     absorb_covered_paragraphs(ctx, &absorbed);
     Ok(())
+}
+
+/// Give what a show rule makes again what it says no more of the element as
+/// written: where the formula of an equation is written, the `alt` of a
+/// figure.
+fn keep_as_written(
+    items: &mut [(Location, Content)],
+    ancestry: &Ancestry,
+    styles: StyleChain,
+) {
+    let made_again = ancestry.made_again();
+    if made_again.is_empty() {
+        return;
+    }
+    let originals: rustc_hash::FxHashMap<Location, Content> = {
+        let written: rustc_hash::FxHashMap<Location, &Content> = items
+            .iter()
+            .filter(|(loc, _)| !made_again.contains(loc))
+            .map(|(loc, elem)| (*loc, elem))
+            .collect();
+        ancestry
+            .remade()
+            .filter_map(|(first, shown)| Some((shown, (*written.get(&first)?).clone())))
+            .collect()
+    };
+    for (loc, elem) in items {
+        let Some(original) = originals.get(loc) else { continue };
+        if let Some(equation) = original.to_packed::<EquationElem>()
+            && let Some(again) = elem.to_packed::<EquationElem>()
+        {
+            let span = math::source_span(equation);
+            let mut again = again.clone().unpack().pack().spanned(span);
+            again.set_location(*loc);
+            if let Some(label) = elem.label() {
+                again.set_label(label);
+            }
+            *elem = again;
+        } else if let Some(figure) = original.to_packed::<FigureElem>()
+            && let Some(alt) = figure.alt.get_cloned(styles)
+            && let Some(mut again) = elem.to_packed::<FigureElem>().cloned()
+            && again.alt.get_ref(styles).is_none()
+        {
+            again.alt.set(Some(alt));
+            *elem = again.pack();
+        }
+    }
 }
 
 /// Drop each heading the outline or the bibliography prints (see
@@ -877,6 +1071,30 @@ fn forget_dropped_nodes(ctx: &mut ConvertContext) {
     ctx.label_to_id.retain(|_, id| kept.contains(id));
 }
 
+/// The decorative images of the first page above every item of the document
+/// (see [`crate::CndDocument::header`]).
+fn header_images(
+    introspector: &dyn Introspector,
+    ancestry: &Ancestry,
+    items: &[(Location, Content)],
+) -> Vec<Location> {
+    // How far down the first page an element is.
+    let height = |location: Location| {
+        let position = introspector.position(location)?.as_paged()?;
+        (position.page.get() == 1).then_some(position.point.y)
+    };
+    let content = items.iter().filter_map(|(location, _)| height(*location)).min();
+    introspector
+        .query(&ImageElem::ELEM.select())
+        .iter()
+        .filter_map(|image| image.location())
+        .filter(|location| ancestry.is_artifact(*location))
+        .filter(|location| {
+            height(*location).is_some_and(|y| content.is_none_or(|content| y < content))
+        })
+        .collect()
+}
+
 /// Place each node into the list that holds it, in reading order.
 ///
 /// A node in a slot of a kind in `routed` goes to its slot's owner: a list
@@ -896,22 +1114,35 @@ fn forget_dropped_nodes(ctx: &mut ConvertContext) {
 fn assemble(
     items: Vec<(Location, CndNode)>,
     ancestry: &Ancestry,
+    restyled: &Restyled,
     routed: &[SlotKind],
     footnotes: &mut [crate::model::Footnote],
     entry_to_pool: &rustc_hash::FxHashMap<Location, Uuid>,
-) -> Vec<CndNode> {
+) -> (Vec<CndNode>, Programs) {
+    let own_items: rustc_hash::FxHashSet<Location> =
+        restyled.items.values().flatten().copied().collect();
     let mut flow = Vec::new();
     let mut slots: rustc_hash::FxHashMap<SlotKey, Vec<(Location, CndNode)>> =
         rustc_hash::FxHashMap::default();
     for (location, node) in items {
-        match ancestry.slot_of(location) {
+        let slot = if own_items.contains(&location) {
+            Some(SlotKey::Item(location))
+        } else {
+            ancestry.slot_of(location)
+        };
+        match slot {
             Some(slot) if routed.contains(&slot.kind()) => {
                 slots.entry(slot).or_default().push((location, node));
             }
             _ => flow.push((location, node)),
         }
     }
-    let mut assembler = Assembler { ancestry, slots };
+    let mut assembler = Assembler {
+        ancestry,
+        restyled,
+        slots,
+        programs: Programs::default(),
+    };
     let roots = assembler.nodes(flow, &[]);
     let pool_to_entry: rustc_hash::FxHashMap<Uuid, Location> =
         entry_to_pool.iter().map(|(entry, pool)| (*pool, *entry)).collect();
@@ -923,12 +1154,50 @@ fn assemble(
     }
     // Whatever is left in `slots` afterwards belongs to an owner that was
     // never placed: it is dropped.
-    roots
+    (roots, assembler.programs)
 }
 
 struct Assembler<'a> {
     ancestry: &'a Ancestry,
+    restyled: &'a Restyled,
     slots: rustc_hash::FxHashMap<SlotKey, Vec<(Location, CndNode)>>,
+    programs: Programs,
+}
+
+/// What the programs read ask of the records (see [`program::Program`]).
+#[derive(Default)]
+struct Programs {
+    lists: Vec<(Uuid, Uuid)>,
+    targets: Vec<(Uuid, Uuid)>,
+}
+
+impl Programs {
+    fn settle(self, ctx: &mut ConvertContext) {
+        let lists = self
+            .lists
+            .into_iter()
+            .map(|(list, line)| {
+                let location = ctx.records.get(&line).and_then(|record| record.location);
+                (list, NodeRecord::synthetic(location))
+            })
+            .collect();
+        // The location is the line's: never the list's entry in
+        // `location_to_id`.
+        ctx.register_records(Records { own: Vec::new(), synthetic: lists });
+        for (number, line) in self.targets {
+            let Some(from) = ctx.records.get_mut(&number) else { continue };
+            let (label, location) = (from.label.take(), from.location);
+            if let Some(label) = label {
+                ctx.label_to_id.insert(label, line);
+                if let Some(to) = ctx.records.get_mut(&line) {
+                    to.label.get_or_insert(label);
+                }
+            }
+            if let Some(location) = location {
+                ctx.location_to_id.insert(location, line);
+            }
+        }
+    }
 }
 
 impl Assembler<'_> {
@@ -962,9 +1231,24 @@ impl Assembler<'_> {
                 mut node => {
                     let path = stack.last().map_or(seed, |frame| frame.path.as_slice());
                     self.fill(location, &mut node, path);
-                    match stack.last_mut() {
-                        Some(parent) => parent.node.children.push(node),
-                        None => out.push(node),
+                    let list = match stack.last_mut() {
+                        Some(parent) => &mut parent.node.children,
+                        None => &mut out,
+                    };
+                    let start = |cell: &Cell| {
+                        self.ancestry.cell_start(
+                            location,
+                            cell.col as usize,
+                            cell.row as usize,
+                        )
+                    };
+                    match program::read(node, start) {
+                        Ok(program) => {
+                            list.extend(program.nodes);
+                            self.programs.lists.extend(program.lists);
+                            self.programs.targets.extend(program.targets);
+                        }
+                        Err(node) => list.push(node),
                     }
                 }
             }
@@ -1010,7 +1294,11 @@ impl Assembler<'_> {
         };
         for (children, key) in slots {
             if let Some(items) = self.slots.remove(&key) {
-                *children = self.nodes(items, path);
+                let before = std::mem::replace(children, self.nodes(items, path));
+                // What a figure shows as data stays beside its body.
+                children.extend(before.into_iter().filter(|node| {
+                    matches!(node, CndNode::Graph(_) | CndNode::Chart(_))
+                }));
             }
         }
     }
@@ -1018,10 +1306,11 @@ impl Assembler<'_> {
     /// Fill the items of the list, enum or term list at `location`: item k
     /// takes the k-th body laid out for it.
     ///
-    /// Typst lays out one body per item, so the counts agree (the debug
-    /// assertion fails loudly in tests if they ever do not). Should they
+    /// Typst lays out one body per item, so the counts agree. Should they
     /// differ, no text is dropped: bodies beyond the last item go to the
-    /// last item, and items beyond the last body stay empty.
+    /// last item, and items beyond the last body stay empty. A list a show
+    /// rule lays out may have a block for each item in their place (see
+    /// `emit::restyled`).
     fn fill_items(
         &mut self,
         location: Location,
@@ -1029,8 +1318,15 @@ impl Assembler<'_> {
         path: &[String],
     ) {
         let keys = self.ancestry.item_slots(location).to_vec();
-        debug_assert_eq!(items.len(), keys.len(), "one body per item");
         let Some(last) = items.len().checked_sub(1) else { return };
+        for (index, block) in
+            self.restyled.items.get(&location).into_iter().flatten().enumerate()
+        {
+            if let Some(routed) = self.slots.remove(&SlotKey::Item(*block)) {
+                let nodes = self.nodes(routed, path);
+                items[index.min(last)].extend(restyled::without_marker(nodes));
+            }
+        }
         for (index, key) in keys.into_iter().enumerate() {
             if let Some(routed) = self.slots.remove(&key) {
                 let nodes = self.nodes(routed, path);
@@ -1108,11 +1404,15 @@ pub fn unrealized_edges(content: &Content) -> TextRecord {
 /// What the frames say about an element that its content does not.
 #[derive(Debug, Clone)]
 struct Site {
-    /// For a grid, the element that stands in for its location (see
-    /// `Ancestry::grids`).
+    /// For a grid or a drawing outside any figure, the element that stands
+    /// in for its location (see `Ancestry::grids`).
     anchor: Option<Location>,
     /// For a figure, whether it is a drawing (see `Ancestry::is_drawing`).
     drawing: bool,
+    /// What the drawing says (see `Ancestry::drawing_text`).
+    drawing_text: Option<EcoString>,
+    /// The same as nodes, under `Feature::CndStructures`.
+    structured: Option<drawing::Structured>,
     /// The language of the element's text, when it differs from the
     /// document's (see `Ancestry::lang_of`).
     lang: Option<EcoString>,
@@ -1164,8 +1464,17 @@ fn dispatch(
         ctx.register(node.base.id, record);
         CndNode::Math(node)
     } else if let Some(image) = content.to_packed::<ImageElem>() {
-        let (node, record) =
-            figure::bare_image(engine, introspector, content, image, styles)?;
+        let (node, record) = figure::bare_image(
+            engine,
+            introspector,
+            content,
+            image,
+            match &site.structured {
+                Some(structured) => structured.words().map(Into::into),
+                None => site.drawing_text,
+            },
+            styles,
+        )?;
         ctx.register(node.base.id, record);
         CndNode::Image(node)
     } else if let Some(figure) = content.to_packed::<FigureElem>() {
@@ -1175,6 +1484,10 @@ fn dispatch(
             content,
             figure,
             site.drawing,
+            match &site.structured {
+                Some(structured) => structured.words().map(Into::into),
+                None => site.drawing_text,
+            },
             realized,
             styles,
         )?;
@@ -1200,6 +1513,20 @@ fn dispatch(
             synthetic: vec![(node.base.id, record)],
         });
         CndNode::Layout(node)
+    } else if let (Some(anchor), Some(text)) = (site.anchor, site.drawing_text) {
+        let (node, record) = {
+            let words = match &site.structured {
+                Some(structured) => structured.words().map(Into::into),
+                None => Some(text),
+            };
+            figure::from_loose(engine, introspector, anchor, words)?
+        };
+        // As for a grid, the anchor is another element's location.
+        ctx.register_records(Records {
+            own: Vec::new(),
+            synthetic: vec![(node.base.id, record)],
+        });
+        CndNode::Figure(node)
     } else {
         return Ok(None);
     };
@@ -1383,7 +1710,7 @@ fn math_cite_marker(cite: &Packed<CiteElem>) -> CiteMarker {
 /// an edge. Text spans are layered on separately in `text_record`.
 fn collect_cite_markers(content: &Content) -> Vec<CiteMarker> {
     let mut markers = Vec::new();
-    let _ = content.traverse(&mut |element| {
+    let _ = children::traverse(content, &mut |element| {
         if let Some(tag) = element.to_packed::<TagElem>()
             && let Tag::Start(inner, _) = &tag.tag
             && let Some(cite) = inner.to_packed::<CiteElem>()
@@ -1413,7 +1740,7 @@ fn collect_cite_markers(content: &Content) -> Vec<CiteMarker> {
 /// content holds such a tag references that footnote (proposal 0004).
 fn collect_footnote_locs(content: &Content) -> Vec<Location> {
     let mut locs = Vec::new();
-    let _ = content.traverse(&mut |element| {
+    let _ = children::traverse(content, &mut |element| {
         if let Some(tag) = element.to_packed::<TagElem>()
             && let Tag::Start(inner, _) = &tag.tag
             && inner.to_packed::<FootnoteElem>().is_some()
@@ -1461,8 +1788,12 @@ const CODE_TITLE_HINT: &str = "code-title";
 /// §6.3): the kind comes from the author only, never from a guess. Any
 /// other value says nothing. Everything laid out inside the bracketed
 /// table sees the hint too (its cells' paragraphs, a figure around it), so
-/// the key leaves every node's metadata.
+/// the key leaves every node's metadata. So do `graph` and `chart`, which
+/// are nodes already (see [`drawing::Authored`]).
 fn promote_hints(node: &mut CndNode) {
+    for key in drawing::AUTHORED_KEYS {
+        node.base_mut().state_metadata.remove(key);
+    }
     let table_kind = node.base_mut().state_metadata.remove(TABLE_KIND_HINT);
     let code_title = node.base_mut().state_metadata.remove(CODE_TITLE_HINT);
     match node {
@@ -1525,7 +1856,55 @@ pub fn figure_number(
     let display = counter
         .display_at(engine, location, styles, numbering, figure.span())
         .ok()?;
+    let display = resolved(engine, display, location, styles);
     Some(extract::extract_text(&display))
+}
+
+/// A displayed counter whose `context` blocks are what they return at
+/// `location`: a numbering may read another counter in one.
+pub fn resolved(
+    engine: &mut Engine,
+    display: Content,
+    location: Location,
+    styles: StyleChain,
+) -> Content {
+    resolved_to(engine, display, location, styles, 0)
+}
+
+/// See [`resolved`]; `depth` is how many blocks return this one.
+fn resolved_to(
+    engine: &mut Engine,
+    display: Content,
+    location: Location,
+    styles: StyleChain,
+    depth: usize,
+) -> Content {
+    /// Blocks that return blocks without end are left as they are.
+    const MAX_DEPTH: usize = 8;
+    if let Some(sequence) = display.to_packed::<SequenceElem>() {
+        let children = sequence.children.clone();
+        return Content::sequence(
+            children
+                .into_iter()
+                .map(|child| resolved_to(engine, child, location, styles, depth)),
+        );
+    }
+    if let Some(styled) = display.to_packed::<StyledElem>() {
+        let child = styled.child.clone();
+        return resolved_to(engine, child, location, styles.chain(&styled.styles), depth)
+            .styled_with_map(styled.styles.clone());
+    }
+    let Some(mut block) = display.to_packed::<ContextElem>().cloned() else {
+        return display;
+    };
+    if depth == MAX_DEPTH {
+        return display;
+    }
+    block.set_location(location);
+    match CONTEXT_RULE(&block, engine, styles) {
+        Ok(content) => resolved_to(engine, content, location, styles, depth + 1),
+        Err(_) => display,
+    }
 }
 
 /// The figure's supplement — the word displayed in front of the number

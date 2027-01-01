@@ -4,24 +4,31 @@ use std::ops::{ControlFlow, Range};
 use ecow::EcoString;
 use typst_library::engine::Engine;
 use typst_library::foundations::{
-    Content, Label, NativeElement, Packed, PlainText, SequenceElem, Style, StyleChain,
-    StyledElem, Value,
+    Content, Element, Label, NativeElement, Packed, PlainText, SequenceElem, Style,
+    StyleChain, StyledElem, Value,
 };
-use typst_library::introspection::{Location, Tag, TagElem};
-use typst_library::layout::{HElem, Spacing};
+use typst_library::introspection::{Location, MetadataElem, Tag, TagElem};
+use typst_library::layout::{
+    BlockElem, BoxElem, GridCell, HElem, HideElem, InlineElem, PadElem, PlaceElem,
+    Spacing,
+};
 use typst_library::math::EquationElem;
 use typst_library::model::{
-    ArtifactElem, CitationForm, CiteElem, Destination, EmphElem, EnumElem, FigureElem,
-    FootnoteElem, HeadingElem, LinkElem, LinkMarker, LinkTarget, ListElem, PdfMarkerTag,
-    PdfMarkerTagKind, QuoteElem, RefElem, StrongElem, TableElem, TermsElem,
+    ArtifactElem, CitationForm, CiteElem, Destination, EmphElem, EnumElem, EnumItem,
+    FigureElem, FootnoteElem, HeadingElem, LinkElem, LinkMarker, LinkTarget, ListElem,
+    ListItem, ParbreakElem, PdfMarkerTag, PdfMarkerTagKind, QuoteElem, RefElem,
+    StrongElem, TableCell, TableElem, TermItem, TermsElem,
 };
 use typst_library::text::{
     HighlightElem, LinebreakElem, RawElem, SmartQuoteElem, SpaceElem, StrikeElem,
-    SubElem, SuperElem, UnderlineElem,
+    SubElem, SuperElem, TextElem, UnderlineElem,
 };
-use typst_library::visualize::ImageElem;
+use typst_library::visualize::{ImageElem, RectElem};
 use typst_syntax::{FileId, Span};
 
+use crate::emit::children;
+use crate::emit::formula_contexts;
+use crate::emit::latex::math_latex;
 use crate::emit::linear::math_linear;
 use crate::emit::shown_quotes;
 use crate::rich_text::{
@@ -83,7 +90,7 @@ fn instance_source(
 ) -> Option<String> {
     let own = lookup(equation.span())?;
     let inner = own.text.strip_prefix('$')?.strip_suffix('$')?.trim().to_owned();
-    let foreign = body.traverse(&mut |element| {
+    let foreign = children::traverse(body, &mut |element| {
         let span = element.span();
         if span.is_detached() {
             return ControlFlow::Continue(());
@@ -103,16 +110,17 @@ fn instance_source(
 }
 
 /// The text an inline equation contributes to a text, its linear form
-/// ([`math_linear`]), and the `raw` of its `math` mark, its source
-/// ([`equation_source`]) when there is one. The formula never vanishes.
+/// ([`math_linear`]), and the `raw` of its `math` mark: its source
+/// ([`equation_source`]) when there is one, and its LaTeX ([`math_latex`]).
+/// The formula never vanishes.
 fn equation_text(
     equation: &Content,
     body: &Content,
     lookup: Option<SourceLookup<'_>>,
 ) -> (String, Option<RawSource>) {
-    let raw = lookup
-        .and_then(|lookup| equation_source(equation, body, lookup))
-        .map(RawSource::typst);
+    let source = lookup.and_then(|lookup| equation_source(equation, body, lookup));
+    let _scoped = formula_contexts::within(equation.location());
+    let raw = RawSource::formula(source, math_latex(body));
     (math_linear(body), raw)
 }
 
@@ -174,13 +182,12 @@ fn mark_kind(inner: &Content) -> Option<&'static str> {
             return None;
         }
         CODE
-    } else if let Some(equation) = inner.to_packed::<EquationElem>() {
+    } else {
+        let equation = inner.to_packed::<EquationElem>()?;
         if equation.block.get(materialized) {
             return None;
         }
         MATH
-    } else {
-        return None;
     };
     Some(kind)
 }
@@ -191,7 +198,7 @@ fn mark_kind(inner: &Content) -> Option<&'static str> {
 /// table, block quote, raw block, block equation), to a text of its own (a
 /// term, which a term's description paragraph opens with), or to no node at
 /// all (a PDF artifact, which Typst's accessibility model defines as
-/// decoration; a term's separator is one).
+/// decoration; a term's separator is one; what `hide` keeps off the page).
 ///
 /// Realization can wrap such an element's tags inside a paragraph — a show
 /// rule that boxes a quote, or re-emits a heading's body in fresh markup —
@@ -207,6 +214,7 @@ fn mark_kind(inner: &Content) -> Option<&'static str> {
 fn is_excluded_scope(inner: &Content) -> bool {
     let elem = inner.elem();
     if elem == ArtifactElem::ELEM
+        || elem == HideElem::ELEM
         || elem == HeadingElem::ELEM
         || elem == ListElem::ELEM
         || elem == EnumElem::ELEM
@@ -270,6 +278,41 @@ pub struct Extracted {
     /// [`tag_range`]), never of the paragraph, which must leave them out of
     /// the edges it collects by location.
     pub suppressed: Vec<Location>,
+}
+
+impl Extracted {
+    /// Note the link written around the whole text.
+    pub fn link_whole(&mut self, dest: &LinkDest) {
+        let end = self.value.chars().count() as i64;
+        let known = self
+            .markers
+            .iter()
+            .any(|marker| matches!(&marker.kind, MarkerKind::Link(link) if link == dest));
+        if end > 0 && !known {
+            let kind = MarkerKind::Link(dest.clone());
+            self.markers.push(ExtractedMarker { kind, span: Some((0, end)) });
+        }
+    }
+
+    /// Leave out the first `count` code points, and what is marked in them
+    /// only.
+    pub fn skip(&mut self, count: usize) {
+        self.value = self.value.chars().skip(count).collect();
+        let count = count as i64;
+        self.marks.retain_mut(|mark| {
+            mark.start = (mark.start - count).max(0);
+            mark.end -= count;
+            mark.end > mark.start
+        });
+        self.markers.retain_mut(|marker| match &mut marker.span {
+            Some((start, end)) => {
+                *start -= count;
+                *end -= count;
+                *start >= 0
+            }
+            None => true,
+        });
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -472,6 +515,95 @@ fn flatten(content: &Content, f: &mut impl FnMut(&Content)) {
     }
 }
 
+/// The kind of each leaf of `content` and where it was written, tags and
+/// spaces aside: the same for a line laid out again.
+pub fn written_leaves(content: &Content) -> Vec<(Element, Span)> {
+    let mut leaves = Vec::new();
+    flatten(content, &mut |leaf| {
+        if !leaf.is::<TagElem>() && !leaf.is::<SpaceElem>() {
+            leaves.push((leaf.elem(), leaf.span()));
+        }
+    });
+    leaves
+}
+
+/// The tags `content` opens with, before anything it lays out.
+pub fn first_tags(content: &Content) -> Vec<Tag> {
+    let mut tags = Vec::new();
+    let mut started = false;
+    flatten(content, &mut |leaf| match leaf.to_packed::<TagElem>() {
+        Some(tag) if !started => tags.push(tag.tag.clone()),
+        _ => started = true,
+    });
+    tags
+}
+
+/// The first leaf of `content` that lays something out.
+pub fn first_shown(content: &Content) -> Option<Content> {
+    let mut first = None;
+    flatten(content, &mut |leaf| {
+        if first.is_none() && !leaf.is::<TagElem>() {
+            first = Some(leaf.clone());
+        }
+    });
+    first
+}
+
+/// The heading a paragraph opens with: one that a show rule prints in the
+/// line of the text it titles. The last one, when only headings come before
+/// the text.
+pub fn run_in_heading(body: &Content) -> Option<Location> {
+    let mut heading = None;
+    let mut open = None;
+    let mut started = false;
+    flatten(body, &mut |leaf| {
+        if started {
+            return;
+        }
+        match leaf.to_packed::<TagElem>().map(|tag| &tag.tag) {
+            Some(Tag::Start(inner, _)) if inner.is::<HeadingElem>() => {
+                open = inner.location();
+            }
+            Some(Tag::End(end, ..)) if open == Some(*end) => heading = open.take(),
+            None if open.is_none() => {
+                started = !leaf.is::<SpaceElem>() && !leaf.is::<HElem>();
+            }
+            _ => {}
+        }
+    });
+    heading
+}
+
+/// The elements that end in `body` without starting there.
+pub fn ended(body: &Content) -> Vec<Location> {
+    let mut started = Vec::new();
+    let mut ended = Vec::new();
+    flatten(body, &mut |leaf| match leaf.to_packed::<TagElem>().map(|tag| &tag.tag) {
+        Some(Tag::Start(inner, _)) => started.extend(inner.location()),
+        Some(Tag::End(end, ..)) if !started.contains(end) => ended.push(*end),
+        _ => {}
+    });
+    ended
+}
+
+/// The spans of what a paragraph's `body` lays out, a reference standing for
+/// the text it prints. A leaf no source gave has none.
+pub fn written_spans(body: &Content) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let mut open = None;
+    flatten(body, &mut |leaf| match leaf.to_packed::<TagElem>().map(|tag| &tag.tag) {
+        Some(Tag::Start(inner, _)) if open.is_none() && inner.is::<RefElem>() => {
+            open = inner.location();
+            spans.push(inner.span());
+        }
+        Some(Tag::End(end, ..)) if open == Some(*end) => open = None,
+        None if open.is_none() && !leaf.is::<SpaceElem>() => spans.push(leaf.span()),
+        _ => {}
+    });
+    spans.retain(|span| !span.is_detached());
+    spans
+}
+
 /// `body` without its first `count` leaves (see [`prefix_len`]), its tags
 /// kept.
 pub fn drop_leaves(body: &Content, count: usize) -> Content {
@@ -522,14 +654,40 @@ fn filter_leaves(content: &Content, keep: &mut impl FnMut(&Content) -> bool) -> 
 /// such a revoked style is no sign of a rule on the element. A leaf left
 /// out that lays out text and is in no revoked style is: only then is the
 /// label to be trimmed.
-pub fn authored_range(body: &Content, authored: &Content) -> Option<(Content, bool)> {
+///
+/// With `tail`, the words laid out after the authored text are part of the
+/// range: a caption's rule prints the source of its figure there.
+pub fn authored_range(
+    body: &Content,
+    authored: &Content,
+    tail: bool,
+) -> Option<(Content, bool)> {
     let mut spans = rustc_hash::FxHashSet::default();
-    let _ = authored.traverse(&mut |element: Content| {
+    let _ = children::traverse(authored, &mut |element| {
         if !element.span().is_detached() {
             spans.insert(element.span());
         }
         ControlFlow::<()>::Continue(())
     });
+    // A package hands its show rule what to print through a `metadata` in the
+    // text (a theorem's statement, in its caption, after the title): it is
+    // the author's too. When only that is printed, the rule makes the whole
+    // text, number included, and nothing tells what it adds.
+    let prints_text = {
+        let mut found = false;
+        flatten(body, &mut |leaf| {
+            found |= !leaf.is::<TagElem>() && spans.contains(&leaf.span());
+        });
+        found
+    };
+    if prints_text {
+        let _ = children::traverse(authored, &mut |element| {
+            if let Some(metadata) = element.to_packed::<MetadataElem>() {
+                note_spans(&metadata.value, &mut spans);
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
     let mut leaves = Vec::new();
     let mut revoked = Vec::new();
     flatten_revoked(body, false, &mut |leaf, in_revoked| {
@@ -562,13 +720,30 @@ pub fn authored_range(body: &Content, authored: &Content) -> Option<(Content, bo
     while last + 1 < leaves.len() && revoked[last + 1] {
         last += 1;
     }
-    let lays_out_text = |leaf: &Content| {
-        leaf.with::<dyn PlainText>().is_some_and(|textable| {
-            let mut text = EcoString::new();
+    let printed = |leaf: &Content| {
+        let mut text = EcoString::new();
+        if let Some(textable) = leaf.with::<dyn PlainText>() {
             textable.plain_text(&mut text);
-            !text.trim().is_empty()
-        })
+        }
+        text
     };
+    let lays_out_text = |leaf: &Content| !printed(leaf).trim().is_empty();
+    if tail {
+        let after: EcoString = leaves[last + 1..].iter().map(printed).collect();
+        if says_words(&after) {
+            last = leaves.len() - 1;
+        }
+    }
+    // A bracket of the rule's before the first word stays when its pair is
+    // in the range: "(Bound). Stock never exceeds…".
+    if let Some(before) = leaves[..first].iter().rposition(lays_out_text)
+        && printed(&leaves[before]).trim() == "("
+    {
+        let inside: EcoString = leaves[first..=last].iter().map(printed).collect();
+        if inside.matches(')').count() > inside.matches('(').count() {
+            first = before;
+        }
+    }
     let decorated = leaves
         .iter()
         .zip(&revoked)
@@ -576,6 +751,38 @@ pub fn authored_range(body: &Content, authored: &Content) -> Option<(Content, bo
         .filter(|(index, _)| *index < first || *index > last)
         .any(|(_, (leaf, revoked))| !revoked && lays_out_text(leaf));
     Some((Content::sequence(leaves[first..=last].iter().cloned()), decorated))
+}
+
+/// The text `body` prints, as its leaves write it.
+pub fn printed_text(body: &Content) -> EcoString {
+    let mut text = EcoString::new();
+    flatten(body, &mut |leaf| {
+        if let Some(textable) = leaf.with::<dyn PlainText>() {
+            textable.plain_text(&mut text);
+        }
+    });
+    text
+}
+
+/// Whether `text` holds a word, more than a number, a letter or a mark.
+pub fn says_words(text: &str) -> bool {
+    text.split(|c: char| !c.is_alphabetic())
+        .any(|word| word.chars().nth(1).is_some())
+}
+
+/// Note the spans of the content `value` holds.
+fn note_spans(value: &Value, spans: &mut rustc_hash::FxHashSet<Span>) {
+    match value {
+        Value::Content(content) => {
+            let _ = children::traverse(content, &mut |element| {
+                spans.insert(element.span());
+                ControlFlow::<()>::Continue(())
+            });
+        }
+        Value::Array(array) => array.iter().for_each(|value| note_spans(value, spans)),
+        Value::Dict(dict) => dict.iter().for_each(|(_, value)| note_spans(value, spans)),
+        _ => {}
+    }
 }
 
 /// Visit the leaves of `content` as [`flatten`] does, telling whether each
@@ -599,9 +806,16 @@ fn flatten_revoked(content: &Content, revoked: bool, f: &mut impl FnMut(&Content
 
 /// `body` without what it lays out between the tags of the elements at
 /// `locations`, those tags included: the labels read from it on their own
-/// (see `Realized::paragraph_body`).
+/// (see `Realized::paragraph_body`). A heading keeps its tags: the text goes
+/// on after it as after anything left out, without the space before it.
+///
+/// An element that started before the body is left out up to its end: only a
+/// heading does (see `Ancestry::closed_heading`).
 pub fn cut_tag_ranges(body: &Content, locations: &[Location]) -> Content {
-    let mut open: Option<Location> = None;
+    let mut open: Option<Location> =
+        ended(body).into_iter().find(|location| locations.contains(location));
+    let mut keeps_tags = false;
+    let mut leads = open.is_some();
     filter_leaves(body, &mut |leaf| {
         let tag = leaf.to_packed::<TagElem>().map(|tag| &tag.tag);
         match (open, tag) {
@@ -609,13 +823,19 @@ pub fn cut_tag_ranges(body: &Content, locations: &[Location]) -> Content {
                 if inner.location().is_some_and(|loc| locations.contains(&loc)) =>
             {
                 open = inner.location();
-                false
+                keeps_tags = inner.is::<HeadingElem>();
+                keeps_tags
             }
             (Some(location), Some(Tag::End(end, ..))) if *end == location => {
                 open = None;
-                false
+                keeps_tags
             }
-            (None, _) => true,
+            (None, _) => {
+                // The space between a title and the text it opens.
+                let spacing = leaf.is::<SpaceElem>() || leaf.is::<HElem>();
+                leads &= spacing || tag.is_some();
+                !(leads && spacing)
+            }
             _ => false,
         }
     })
@@ -623,10 +843,11 @@ pub fn cut_tag_ranges(body: &Content, locations: &[Location]) -> Content {
 
 /// What a realized paragraph lays out between the tags of the element at
 /// `location`, those tags left out: a term, which opens its description's
-/// paragraph. `None` when the paragraph does not hold both tags.
+/// paragraph. All that comes before its end tag when it started before the
+/// paragraph. `None` when the paragraph does not hold the end tag.
 pub fn tag_range(body: &Content, location: Location) -> Option<Content> {
     // Before the start tag, inside, after the end tag.
-    let mut stage = 0;
+    let mut stage = u8::from(ended(body).contains(&location));
     let range = filter_leaves(body, &mut |leaf| {
         let tag = leaf.to_packed::<TagElem>().map(|tag| &tag.tag);
         match (stage, tag) {
@@ -643,6 +864,24 @@ pub fn tag_range(body: &Content, location: Location) -> Option<Content> {
         }
     });
     (stage == 2).then_some(range)
+}
+
+/// The term that a description's paragraph opens with, as it is printed, and
+/// the rest of the paragraph.
+pub fn split_term(body: &Content) -> Option<(Content, Content)> {
+    let mut label = None;
+    flatten(body, &mut |leaf| {
+        if let Some(Tag::Start(inner, _)) =
+            leaf.to_packed::<TagElem>().map(|tag| &tag.tag)
+            && inner
+                .to_packed::<PdfMarkerTag>()
+                .is_some_and(|marker| marker.kind == PdfMarkerTagKind::TermsItemLabel)
+        {
+            label = label.or(inner.location());
+        }
+    });
+    let label = label?;
+    Some((tag_range(body, label)?, cut_tag_ranges(body, &[label])))
 }
 
 /// Settle a walk: flush what is still open, trim when asked (or when an
@@ -745,8 +984,9 @@ struct MarkerCtx<'a> {
     open_marks: Vec<MarkFrame>,
     /// Closed marks, in closing order.
     marks: Vec<Mark>,
-    /// Open inline equations whose linear form stands in for their
-    /// realized text, which is suppressed.
+    /// Open inline equations, whose linear form stands in for their realized
+    /// text, which is suppressed, and open code of several lines, whose own
+    /// text does.
     math: Vec<Location>,
     /// Open cite/footnote frames — those tags bracket their own rendered
     /// marker text — keyed by the marker element's own location.
@@ -918,9 +1158,7 @@ fn walk(content: &Content, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
             }
             return;
         }
-        for (_, value) in content.fields() {
-            walk_value(value, out, ctx);
-        }
+        walk_children(content, out, ctx);
         return;
     }
 
@@ -939,11 +1177,31 @@ fn walk(content: &Content, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
     // `PlainText` yields nothing for it and the words on either side would be
     // run together ("Plateforme de calcul \\ de coût" -> "calculde coût").
     // A node's `text` is one flat string, so the break becomes a space.
-    if content.to_packed::<LinebreakElem>().is_some() {
-        if !out.is_empty() && !out.ends_with(char::is_whitespace) {
-            out.push(' ');
-            ctx.pos += 1;
+    if content.is::<LinebreakElem>() || content.is::<ParbreakElem>() {
+        separate(out, ctx);
+        return;
+    }
+
+    // Neither are the words of two cells, two items or two placed parts, met
+    // in a boxed block that stands in a line of text.
+    if content.is::<TableCell>()
+        || is_apart(content)
+        || content.is::<GridCell>()
+        || content.is::<ListItem>()
+        || content.is::<EnumItem>()
+        || content.is::<TermItem>()
+    {
+        separate(out, ctx);
+        if content.is::<TermItem>() {
+            let _ = children::each(content, &mut |child| {
+                walk(child, out, ctx);
+                separate(out, ctx);
+                ControlFlow::<()>::Continue(())
+            });
+        } else {
+            walk_children(content, out, ctx);
         }
+        separate(out, ctx);
         return;
     }
 
@@ -957,8 +1215,23 @@ fn walk(content: &Content, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
         return;
     }
 
-    for (_, value) in content.fields() {
-        walk_value(value, out, ctx);
+    walk_children(content, out, ctx);
+}
+
+/// Whether `content` is a block or a placed part that stands on its own. One
+/// of a single character is a piece of a word: a logo's raised letter.
+fn is_apart(content: &Content) -> bool {
+    (content.is::<BlockElem>() || content.is::<PlaceElem>())
+        && content.plain_text().trim().chars().nth(1).is_some()
+}
+
+/// Write a space, unless nothing or a space is written just before.
+fn separate(out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
+    if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+        out.push(' ');
+        ctx.pos += 1;
+        ctx.collapse_space = true;
+        ctx.spaced_any = true;
     }
 }
 
@@ -968,7 +1241,7 @@ fn walk(content: &Content, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
 /// citation or footnote marker is open: the superscript Typst puts on a
 /// footnote number is presentation, not the author's (a link's body is the
 /// author's, and keeps its marks). An inline equation also writes its
-/// linear form here, and suppresses its realized text until it closes.
+/// linear form here, and code of several lines its own text: each suppresses its realized text until it closes.
 fn open_mark(inner: &Content, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
     let Some(kind) = mark_kind(inner) else { return };
     let Some(loc) = inner.location() else { return };
@@ -993,9 +1266,138 @@ fn open_mark(inner: &Content, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
         math_edges(&equation.body, ctx);
         ctx.math.push(loc);
     }
+    if let Some(code) = code_lines(inner) {
+        // A line break is a space in a text, as anywhere else.
+        out.push_str(&code.replace("\n", " "));
+        ctx.pos += code.chars().count() as i64;
+        ctx.collapse_space = false;
+        ctx.math.push(loc);
+    }
     if !in_marker {
         ctx.open_marks.push(MarkFrame { loc, kind, start, raw });
     }
+}
+
+/// The text of code written in a line of text that takes several lines: a
+/// show rule can lay each of them out in a grid, beside its number.
+pub fn code_lines(inner: &Content) -> Option<EcoString> {
+    let raw = inner.to_packed::<RawElem>()?;
+    if raw.block.get(StyleChain::default()) {
+        return None;
+    }
+    let mut text = EcoString::new();
+    raw.plain_text(&mut text);
+    text.trim().contains('\n').then_some(text)
+}
+
+/// How many boxes a paragraph lays out, when it lays out nothing else. If
+/// they hold more paragraphs than that, these are their content, not words of
+/// a line.
+pub fn only_boxes(body: &Content) -> Option<usize> {
+    let mut boxes = 0;
+    let mut others = false;
+    flatten(body, &mut |leaf| {
+        if leaf.is::<BoxElem>() {
+            boxes += 1;
+        } else {
+            others |= !leaf.is::<TagElem>() && !leaf.is::<SpaceElem>();
+        }
+    });
+    (boxes > 0 && !others).then_some(boxes)
+}
+
+/// Whether a box holds a frame or a padding, and not directly words.
+pub fn is_card(content: &Content) -> bool {
+    let Some(held) = content.to_packed::<BoxElem>() else { return false };
+    let mut card = false;
+    if let Some(Some(body)) = held.body.as_option() {
+        flatten(body, &mut |leaf| card |= leaf.is::<RectElem>() || leaf.is::<PadElem>());
+    }
+    card
+}
+
+/// Whether a paragraph lays out empty formulas alone: the part that an aligned
+/// number does not have, its decimals say.
+pub fn is_blank_formula(body: &Content) -> bool {
+    let mut formulas = 0;
+    let mut others = false;
+    flatten(body, &mut |leaf| {
+        if let Some(tag) = leaf.to_packed::<TagElem>() {
+            let Tag::Start(inner, _) = &tag.tag else { return };
+            match inner.to_packed::<EquationElem>() {
+                Some(formula) if math_linear(&formula.body).is_empty() => formulas += 1,
+                _ => others = true,
+            }
+        } else {
+            // What a formula lays out is in its line as an inline element.
+            others |= !leaf.is::<InlineElem>() && !leaf.is::<SpaceElem>();
+        }
+    });
+    formulas > 0 && !others
+}
+
+/// Whether the body of a paragraph has a word out of any box.
+pub fn has_words(body: &Content) -> bool {
+    let mut found = false;
+    flatten(body, &mut |leaf| {
+        found |= leaf
+            .to_packed::<TextElem>()
+            .is_some_and(|text| !text.text.trim().is_empty());
+    });
+    found
+}
+
+/// Whether the body of a paragraph holds code, out of any box: its words are
+/// text of the paragraph, however a show rule lays them out.
+pub fn holds_code(body: &Content) -> bool {
+    !code_spans(body).is_empty()
+}
+
+/// Where each code of such a body is written.
+pub fn code_spans(body: &Content) -> Vec<Span> {
+    let mut spans = Vec::new();
+    flatten(body, &mut |leaf| {
+        if let Some(Tag::Start(inner, _)) =
+            leaf.to_packed::<TagElem>().map(|tag| &tag.tag)
+        {
+            spans.extend(inner.is::<RawElem>().then(|| inner.span()));
+        }
+    });
+    spans
+}
+
+/// Whether the body of a paragraph holds code of several lines.
+pub fn holds_code_lines(body: &Content) -> bool {
+    first_code_lines(body).is_some()
+}
+
+/// The code of several lines that is all a paragraph lays out: a listing,
+/// whether or not it was written as a block.
+pub fn only_code_lines(body: &Content) -> Option<Content> {
+    let code = first_code_lines(body)?;
+    let location = code.location()?;
+    let mut inside = false;
+    let mut alone = true;
+    flatten(body, &mut |leaf| match leaf.to_packed::<TagElem>().map(|tag| &tag.tag) {
+        Some(Tag::Start(inner, _)) => inside |= inner.location() == Some(location),
+        Some(Tag::End(end, ..)) => inside &= *end != location,
+        None => alone &= inside || leaf.is::<SpaceElem>() || leaf.is::<HElem>(),
+    });
+    alone.then_some(code)
+}
+
+fn first_code_lines(body: &Content) -> Option<Content> {
+    let mut code = None;
+    flatten(body, &mut |leaf| {
+        if let Some(Tag::Start(inner, _)) =
+            leaf.to_packed::<TagElem>().map(|tag| &tag.tag)
+            && code.is_none()
+            && code_lines(inner).is_some()
+        {
+            code = Some(inner.clone());
+        }
+    });
+    code
 }
 
 /// Whether the mark element `inner` presents all of `authored`: its body is
@@ -1135,21 +1537,10 @@ fn count_quotes(content: &Content, ctx: &mut MarkerCtx<'_>) {
     if content.is::<SmartQuoteElem>() {
         shown_quote(content, ctx);
     }
-    for (_, value) in content.fields() {
-        count_quotes_in(value, ctx);
-    }
-}
-
-fn count_quotes_in(value: Value, ctx: &mut MarkerCtx<'_>) {
-    match value {
-        Value::Content(content) => count_quotes(&content, ctx),
-        Value::Array(array) => {
-            for value in array {
-                count_quotes_in(value, ctx);
-            }
-        }
-        _ => {}
-    }
+    let _ = children::each(content, &mut |child| {
+        count_quotes(child, ctx);
+        ControlFlow::<()>::Continue(())
+    });
 }
 
 /// The text the page shows for a smart quote: the language's quote, an
@@ -1326,33 +1717,17 @@ pub fn traverse_kept(content: &Content, f: &mut impl FnMut(&Content)) {
         return;
     }
     f(content);
-    for (_, value) in content.fields() {
-        traverse_kept_value(value, f);
-    }
+    let _ = children::each(content, &mut |child| {
+        traverse_kept(child, f);
+        ControlFlow::<()>::Continue(())
+    });
 }
 
-fn traverse_kept_value(value: Value, f: &mut impl FnMut(&Content)) {
-    match value {
-        Value::Content(c) => traverse_kept(&c, f),
-        Value::Array(arr) => {
-            for v in arr {
-                traverse_kept_value(v, f);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn walk_value(value: Value, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
-    match value {
-        Value::Content(c) => walk(&c, out, ctx),
-        Value::Array(arr) => {
-            for v in arr {
-                walk_value(v, out, ctx);
-            }
-        }
-        _ => {}
-    }
+fn walk_children(content: &Content, out: &mut EcoString, ctx: &mut MarkerCtx<'_>) {
+    let _ = children::each(content, &mut |child| {
+        walk(child, out, ctx);
+        ControlFlow::<()>::Continue(())
+    });
 }
 
 /// Open a cite/footnote/link marker frame for a `Tag::Start`'s inner

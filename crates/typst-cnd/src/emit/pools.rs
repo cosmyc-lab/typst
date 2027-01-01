@@ -63,7 +63,11 @@ pub fn build_footnote_pool(
             Some((entry.note.location()?, elem.location()?))
         })
         .collect();
-    for elem in introspector.query(&FootnoteElem::ELEM.select()) {
+    // A show rule that draws the note's mark again in its entry can make Typst
+    // lose track of the note (and number it 0): the pages still hold it.
+    let drawn = ancestry.drawn_notes().iter().cloned();
+    let notes = introspector.query(&FootnoteElem::ELEM.select());
+    for elem in notes.into_iter().chain(drawn) {
         let Some(footnote) = elem.to_packed::<FootnoteElem>() else { continue };
         if footnote.is_ref() {
             continue;
@@ -86,7 +90,10 @@ pub fn build_footnote_pool(
         let label = counter
             .display_at(engine, own_loc, styles, numbering, footnote.span())
             .ok()
-            .map(|num| extract_text(&num).into())
+            .map(|num| {
+                let num = super::convert::resolved(engine, num, own_loc, styles);
+                extract_text(&num).into()
+            })
             .unwrap_or_default();
         // An empty paragraph is never a node.
         let mut synthetic = Synthetic::new(Some(own_loc));
@@ -184,16 +191,25 @@ fn disambiguate_footnote_labels(ctx: &mut ConvertContext) {
         if *count == 1 && taken.insert(note.label.clone()) {
             continue;
         }
-        let mut n = (*count).max(2);
-        let label = loop {
-            let candidate = format!("{}{LABEL_SUFFIX}{n}", note.label);
-            if taken.insert(candidate.clone()) {
-                break candidate;
-            }
-            n += 1;
-        };
-        *count = n;
-        note.label = label;
+        note.label = numbered_label(&note.label, count, &mut taken);
+    }
+}
+
+/// `label` with `~n` appended, `n` counting the times it is shown from 2 on,
+/// or the next number no label has yet.
+pub(crate) fn numbered_label(
+    label: &str,
+    count: &mut usize,
+    taken: &mut rustc_hash::FxHashSet<String>,
+) -> String {
+    let mut n = (*count).max(2);
+    loop {
+        let candidate = format!("{label}{LABEL_SUFFIX}{n}");
+        if taken.insert(candidate.clone()) {
+            *count = n;
+            return candidate;
+        }
+        n += 1;
     }
 }
 
